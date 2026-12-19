@@ -1,0 +1,108 @@
+#include "verify.h"
+
+#include <cmath>
+#include <cstdio>
+#include <stdexcept>
+
+namespace engine {
+
+namespace {
+
+float max_abs_diff(const Matrix& ours, const TensorView& ref) {
+    if (ref.shape.size() != 2 || ref.shape[0] != ours.rows || ref.shape[1] != ours.cols)
+        throw std::runtime_error("reference tensor has a different shape");
+    const float* r = ref.f32();
+    float worst = 0.0f;
+    for (size_t i = 0; i < ours.data.size(); ++i) {
+        const float d = std::fabs(ours.data[i] - r[i]);
+        if (!(d <= worst)) worst = d;  // also catches NaN
+    }
+    return worst;
+}
+
+size_t argmax(const float* x, size_t n) {
+    size_t best = 0;
+    for (size_t i = 1; i < n; ++i) if (x[i] > x[best]) best = i;
+    return best;
+}
+
+}  // namespace
+
+bool VerifyReport::passed(float logit_tolerance) const {
+    if (prompts.empty()) return false;
+    for (const PromptReport& p : prompts) {
+        if (!(p.max_logit_diff <= logit_tolerance)) return false;
+        if (p.argmax_mismatches != 0) return false;
+        if (p.greedy_matched != p.greedy_checked) return false;
+    }
+    return true;
+}
+
+VerifyReport verify(const Model& model, const WeightFile& reference, size_t greedy_tokens) {
+    VerifyReport report;
+    for (size_t i = 0;; ++i) {
+        const std::string p = "prompt" + std::to_string(i) + "/";
+        if (!reference.contains(p + "input_ids")) break;
+
+        const TensorView& ids_t = reference.get(p + "input_ids");
+        std::vector<int32_t> ids(ids_t.i32(), ids_t.i32() + ids_t.num_elements());
+
+        PromptReport pr;
+        pr.n_tokens = ids.size();
+
+        std::vector<Matrix> hidden;
+        Matrix logits = model.forward(ids, /*last_only=*/false, &hidden);
+
+        const TensorView& ref_logits = reference.get(p + "logits");
+        pr.max_logit_diff = max_abs_diff(logits, ref_logits);
+        for (size_t t = 0; t < logits.rows; ++t) {
+            const float* ref_row = ref_logits.f32() + t * logits.cols;
+            if (argmax(logits.row(t), logits.cols) != argmax(ref_row, logits.cols))
+                ++pr.argmax_mismatches;
+        }
+
+        for (size_t k = 0; k < hidden.size(); ++k) {
+            const std::string name = p + "hidden/" + std::to_string(k);
+            if (!reference.contains(name)) break;
+            pr.hidden_diffs.push_back(max_abs_diff(hidden[k], reference.get(name)));
+        }
+
+        const TensorView& greedy_t = reference.get(p + "greedy_ids");
+        const size_t available = greedy_t.num_elements() - ids.size();
+        pr.greedy_checked = available < greedy_tokens ? available : greedy_tokens;
+        std::vector<int32_t> ours = model.generate_greedy(ids, pr.greedy_checked);
+        for (size_t j = 0; j < pr.greedy_checked; ++j) {
+            if (ours[ids.size() + j] != greedy_t.i32()[ids.size() + j]) break;
+            ++pr.greedy_matched;
+        }
+
+        if (!(pr.max_logit_diff <= report.max_logit_diff)) report.max_logit_diff = pr.max_logit_diff;
+        report.prompts.push_back(std::move(pr));
+    }
+    return report;
+}
+
+std::string format_report(const VerifyReport& report) {
+    std::string out;
+    char line[256];
+    for (size_t i = 0; i < report.prompts.size(); ++i) {
+        const PromptReport& p = report.prompts[i];
+        std::snprintf(line, sizeof line,
+                      "prompt %zu: %zu tokens | max logit diff %.3g | top-token mismatches %zu | "
+                      "greedy %zu/%zu match\n",
+                      i, p.n_tokens, p.max_logit_diff, p.argmax_mismatches,
+                      p.greedy_matched, p.greedy_checked);
+        out += line;
+        if (!p.hidden_diffs.empty()) {
+            out += "  max hidden-state diff by layer:";
+            for (size_t k = 0; k < p.hidden_diffs.size(); ++k) {
+                std::snprintf(line, sizeof line, " %.2g", p.hidden_diffs[k]);
+                out += line;
+            }
+            out += "\n";
+        }
+    }
+    return out;
+}
+
+}  // namespace engine

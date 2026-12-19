@@ -1,0 +1,6 @@
+build/
+/models/
+.venv/
+__pycache__/
+.vscode/
+.DS_Store

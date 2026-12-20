@@ -5,8 +5,9 @@ model's weights and generates text with no machine learning library.
 
 Status: the forward pass matches the reference implementation, and a hand-written BPE
 tokenizer matches Hugging Face's exactly, so the engine generates text from a text prompt,
-greedily or with temperature / top-k / top-p sampling. A KV cache makes generation 85x faster
-than rerunning the sequence (`docs/benchmarks.md`). Next: multithreading and SIMD.
+greedily or with temperature / top-k / top-p sampling. A KV cache, a thread pool and ARM NEON
+SIMD bring SmolLM2-135M to about 140 tokens/s decode and 790 tokens/s prefill on an M4 Pro,
+from 0.23 tokens/s for the first version (`docs/benchmarks.md`).
 
 ## Setup (macOS)
 
@@ -73,6 +74,7 @@ on the tiny fixture and on SmolLM2-135M. GoogleTest is downloaded automatically.
 | `docs/tokenizer.md` | Design doc for the tokenizer |
 | `docs/sampling.md` | Design doc for sampling |
 | `docs/kv-cache.md` | Design doc for the KV cache |
+| `docs/cpu-performance.md` | Design doc for threads and SIMD |
 | `docs/benchmarks.md` | Measured speed, by version |
 | `docs/review/` | Study notes and self-check questions, one per concept |
 | `models/` | Exported models (not in git) |

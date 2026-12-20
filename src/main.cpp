@@ -5,10 +5,13 @@
 //   engine generate <model dir> <prompt> [n] [--temp T] [--top-k K] [--top-p P] [--seed S]
 //                                              continue a prompt with n tokens (default 32);
 //                                              greedy unless --temp is above 0
+//   engine bench <model dir> [--prompt N] [--gen N] [--runs R] [--compare]
+//                                              time prefill and decode (--compare: also without the KV cache)
 #include <chrono>
 #include <cstdio>
 #include <exception>
 #include <random>
+#include <algorithm>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
@@ -179,6 +182,98 @@ static int generate_main(int argc, char** argv) {
     return generate_cmd(positional[0], positional[1], n, sampling);
 }
 
+// REVIEW(benchmarking): Rules followed here: (1) one untimed warm-up run,
+// so the OS has paged the weights in from disk and caches are warm; (2) several
+// timed runs, reporting the median, which ignores a single run disturbed by
+// other programs; (3) prefill and decode timed separately, because they are
+// limited by different things (arithmetic versus memory bandwidth);
+// (4) a steady clock, which never jumps when the system time changes.
+static int bench_cmd(int argc, char** argv) {
+    if (argc < 3) throw std::runtime_error("usage: engine bench <model dir> [options]");
+    const std::string dir = argv[2];
+    size_t n_prompt = 64, n_gen = 64, runs = 3;
+    bool compare = false;
+    for (int i = 3; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto value = [&]() -> size_t {
+            if (i + 1 >= argc) throw std::runtime_error(a + " needs a value");
+            return std::stoul(argv[++i]);
+        };
+        if (a == "--prompt") n_prompt = value();
+        else if (a == "--gen") n_gen = value();
+        else if (a == "--runs") runs = value();
+        else if (a == "--compare") compare = true;
+        else throw std::runtime_error("unknown option " + a);
+    }
+    if (n_prompt == 0 || n_gen == 0 || runs == 0) throw std::runtime_error("values must be > 0");
+
+    WeightFile weights(dir + "/model.bin");
+    engine::Model model(weights);
+    engine::Tokenizer tok(dir + "/tokenizer.bin");
+
+    // A prompt of exactly n_prompt tokens: ordinary English, repeated.
+    const std::vector<int32_t> text = tok.encode(
+        "The quick brown fox jumps over the lazy dog while the sun sets slowly behind the hills. ");
+    std::vector<int32_t> prompt;
+    while (prompt.size() < n_prompt) prompt.push_back(text[prompt.size() % text.size()]);
+
+    using Clock = std::chrono::steady_clock;
+    auto seconds = [](Clock::time_point a, Clock::time_point b) {
+        return std::chrono::duration<double>(b - a).count();
+    };
+    auto median = [](std::vector<double> v) {
+        std::sort(v.begin(), v.end());
+        return v[v.size() / 2];
+    };
+
+    // One run with the cache: returns {prefill seconds, decode seconds}.
+    auto cached_run = [&]() {
+        engine::KVCache cache(model.config(), n_prompt + n_gen);
+        engine::Sampler greedy(engine::SamplerConfig{});
+        const auto t0 = Clock::now();
+        engine::Matrix logits = model.forward(prompt, cache, /*last_only=*/true);
+        int32_t next = greedy.sample(logits.row(0), logits.cols);
+        const auto t1 = Clock::now();
+        for (size_t i = 1; i < n_gen; ++i) {
+            logits = model.forward({next}, cache, true);
+            next = greedy.sample(logits.row(0), logits.cols);
+        }
+        const auto t2 = Clock::now();
+        return std::make_pair(seconds(t0, t1), seconds(t1, t2));
+    };
+
+    std::printf("model %s: %u layers, hidden %u; prompt %zu tokens, generate %zu, %zu runs (median)\n",
+                dir.c_str(), model.config().n_layers, model.config().hidden_size, n_prompt, n_gen,
+                runs);
+    cached_run();  // warm-up
+    std::vector<double> prefill, decode;
+    for (size_t r = 0; r < runs; ++r) {
+        const auto [p, d] = cached_run();
+        prefill.push_back(p);
+        decode.push_back(d);
+    }
+    const double pf = median(prefill), dc = median(decode);
+    std::printf("KV cache    time to first token %8.1f ms | prefill %7.1f tokens/s | decode %6.2f tokens/s\n",
+                pf * 1e3, n_prompt / pf, (n_gen - 1) / dc);
+
+    if (compare) {
+        // The old loop: every token reruns the whole sequence. One run; it is slow.
+        std::vector<int32_t> ids = prompt;
+        engine::Sampler greedy(engine::SamplerConfig{});
+        const auto t0 = Clock::now();
+        double first = 0.0;
+        for (size_t i = 0; i < n_gen; ++i) {
+            const engine::Matrix logits = model.forward(ids, true);
+            ids.push_back(greedy.sample(logits.row(0), logits.cols));
+            if (i == 0) first = seconds(t0, Clock::now());
+        }
+        const double total = seconds(t0, Clock::now());
+        std::printf("no cache    time to first token %8.1f ms | %32s decode %6.2f tokens/s\n",
+                    first * 1e3, "", (n_gen - 1) / (total - first));
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     try {
         const std::string cmd = argc > 1 ? argv[1] : "";
@@ -186,6 +281,7 @@ int main(int argc, char** argv) {
         if (cmd == "verify" && argc == 4) return verify_cmd(argv[2], argv[3]);
         if (cmd == "tokenize" && argc == 4) return tokenize_cmd(argv[2], argv[3]);
         if (cmd == "generate") return generate_main(argc, argv);
+        if (cmd == "bench") return bench_cmd(argc, argv);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "error: %s\n", e.what());
         return 1;
@@ -195,6 +291,7 @@ int main(int argc, char** argv) {
                  "       engine verify <model.bin> <reference.bin>\n"
                  "       engine tokenize <tokenizer.bin> <text>\n"
                  "       engine generate <model dir> <prompt> [n_tokens]\n"
-                 "                       [--temp T] [--top-k K] [--top-p P] [--seed S]\n");
+                 "                       [--temp T] [--top-k K] [--top-p P] [--seed S]\n"
+                 "       engine bench <model dir> [--prompt N] [--gen N] [--runs R] [--compare]\n");
     return 2;
 }

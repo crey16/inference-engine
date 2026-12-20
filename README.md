@@ -5,8 +5,8 @@ model's weights and generates text with no machine learning library.
 
 Status: the forward pass matches the reference implementation, and a hand-written BPE
 tokenizer matches Hugging Face's exactly, so the engine generates text from a text prompt,
-greedily or with temperature / top-k / top-p sampling. Generation recomputes everything each
-step; the KV cache is next.
+greedily or with temperature / top-k / top-p sampling. A KV cache makes generation 85x faster
+than rerunning the sequence (`docs/benchmarks.md`). Next: multithreading and SIMD.
 
 ## Setup (macOS)
 
@@ -40,6 +40,7 @@ cmake --build build
 ./build/engine tokenize models/smollm2-135m/tokenizer.bin "Hello, world!"
 ./build/engine generate models/smollm2-135m "The capital of France is" 20
 ./build/engine generate models/smollm2-135m "Once upon a time" 40 --temp 0.8 --top-p 0.9
+./build/engine bench models/smollm2-135m --prompt 64 --gen 64 --compare
 ```
 
 `verify` runs the forward pass on the exported test prompts and compares every logit with
@@ -71,5 +72,7 @@ on the tiny fixture and on SmolLM2-135M. GoogleTest is downloaded automatically.
 | `docs/testing.md` | Design doc for the tests |
 | `docs/tokenizer.md` | Design doc for the tokenizer |
 | `docs/sampling.md` | Design doc for sampling |
+| `docs/kv-cache.md` | Design doc for the KV cache |
+| `docs/benchmarks.md` | Measured speed, by version |
 | `docs/review/` | Study notes and self-check questions, one per concept |
 | `models/` | Exported models (not in git) |

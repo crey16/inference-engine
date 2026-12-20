@@ -20,12 +20,6 @@ float max_abs_diff(const Matrix& ours, const TensorView& ref) {
     return worst;
 }
 
-size_t argmax(const float* x, size_t n) {
-    size_t best = 0;
-    for (size_t i = 1; i < n; ++i) if (x[i] > x[best]) best = i;
-    return best;
-}
-
 }  // namespace
 
 bool VerifyReport::passed(float logit_tolerance) const {

@@ -5,6 +5,7 @@
 #include <functional>
 #include <vector>
 
+#include "sampler.h"
 #include "tensor.h"
 #include "weights.h"
 
@@ -37,6 +38,11 @@ public:
     // chosen; returning false stops generation early (e.g. at end-of-text).
     std::vector<int32_t> generate_greedy(
         std::vector<int32_t> ids, size_t n_new,
+        const std::function<bool(int32_t)>& on_token = nullptr) const;
+
+    // Same loop, with the next token chosen by `sampler` (which may be random).
+    std::vector<int32_t> generate(
+        std::vector<int32_t> ids, size_t n_new, Sampler& sampler,
         const std::function<bool(int32_t)>& on_token = nullptr) const;
 
 private:

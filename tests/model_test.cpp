@@ -105,6 +105,22 @@ TEST_F(TinyModel, CallbackSeesEachTokenAndCanStop) {
     EXPECT_EQ(seen[1], full[4]);
 }
 
+TEST_F(TinyModel, SamplingIsReproducibleWithASeed) {
+    const std::vector<int32_t> ids = {5, 17, 42};
+    SamplerConfig c;
+    c.temperature = 1.0f;
+    c.top_p = 0.9f;
+    c.seed = 99;
+    Sampler a(c), b(c);
+    EXPECT_EQ(model_->generate(ids, 6, a), model_->generate(ids, 6, b));
+}
+
+TEST_F(TinyModel, TemperatureZeroMatchesGreedy) {
+    const std::vector<int32_t> ids = {5, 17, 42};
+    Sampler greedy(SamplerConfig{});
+    EXPECT_EQ(model_->generate(ids, 5, greedy), model_->generate_greedy(ids, 5));
+}
+
 TEST_F(TinyModel, RejectsBadInput) {
     EXPECT_THROW(model_->forward({}), std::runtime_error);
     EXPECT_THROW(model_->forward({1, 2, 320}), std::runtime_error);  // vocab is 0..319

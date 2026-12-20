@@ -2,12 +2,17 @@
 //   engine inspect <file.bin>                  print the config and tensor table
 //   engine verify <model.bin> <reference.bin>  compare our output with the reference
 //   engine tokenize <tokenizer.bin> <text>     show the token ids and pieces of a text
-//   engine generate <model dir> <prompt> [n]   continue a prompt with n tokens (default 32)
+//   engine generate <model dir> <prompt> [n] [--temp T] [--top-k K] [--top-p P] [--seed S]
+//                                              continue a prompt with n tokens (default 32);
+//                                              greedy unless --temp is above 0
 #include <chrono>
 #include <cstdio>
 #include <exception>
+#include <random>
 #include <cstdlib>
+#include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "model.h"
 #include "tokenizer.h"
@@ -110,7 +115,9 @@ static int tokenize_cmd(const std::string& tokenizer_path, const std::string& te
     return 0;
 }
 
-static int generate_cmd(const std::string& dir, const std::string& prompt, size_t n_new) {
+static int generate_cmd(const std::string& dir, const std::string& prompt, size_t n_new,
+                        const engine::SamplerConfig& sampling) {
+    engine::Sampler sampler(sampling);  // checks the settings before any work
     WeightFile weights(dir + "/model.bin");
     engine::Model model(weights);
     engine::Tokenizer tok(dir + "/tokenizer.bin");
@@ -125,7 +132,7 @@ static int generate_cmd(const std::string& dir, const std::string& prompt, size_
     std::string pending;
     size_t produced = 0;
     const auto start = std::chrono::steady_clock::now();
-    model.generate_greedy(ids, n_new, [&](int32_t id) {
+    model.generate(ids, n_new, sampler, [&](int32_t id) {
         ++produced;
         if (id == eos) return false;
         pending += tok.token_bytes(id);
@@ -139,7 +146,37 @@ static int generate_cmd(const std::string& dir, const std::string& prompt, size_
     const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
     std::fprintf(stderr, "\n[%zu prompt tokens, %zu generated in %.1f s, %.2f tokens/s]\n",
                  ids.size(), produced, elapsed.count(), produced / elapsed.count());
+    if (sampling.temperature > 0.0f)
+        std::fprintf(stderr, "[temp %g, top-k %zu, top-p %g, seed %llu]\n", sampling.temperature,
+                     sampling.top_k, sampling.top_p,
+                     static_cast<unsigned long long>(sampling.seed));
     return 0;
+}
+
+// Parses: <model dir> <prompt> [n] [--temp T] [--top-k K] [--top-p P] [--seed S]
+static int generate_main(int argc, char** argv) {
+    std::vector<std::string> positional;
+    engine::SamplerConfig sampling;
+    bool seed_given = false;
+    for (int i = 2; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto value = [&]() -> std::string {
+            if (i + 1 >= argc) throw std::runtime_error(a + " needs a value");
+            return argv[++i];
+        };
+        if (a == "--temp") sampling.temperature = std::stof(value());
+        else if (a == "--top-k") sampling.top_k = std::stoul(value());
+        else if (a == "--top-p") sampling.top_p = std::stof(value());
+        else if (a == "--seed") { sampling.seed = std::stoull(value()); seed_given = true; }
+        else if (a.rfind("--", 0) == 0) throw std::runtime_error("unknown option " + a);
+        else positional.push_back(a);
+    }
+    if (positional.size() < 2 || positional.size() > 3)
+        throw std::runtime_error("usage: engine generate <model dir> <prompt> [n_tokens] [options]");
+    // No seed given: pick one, and print it so an interesting run can be repeated.
+    if (!seed_given) sampling.seed = std::random_device{}();
+    const size_t n = positional.size() == 3 ? std::stoul(positional[2]) : 32;
+    return generate_cmd(positional[0], positional[1], n, sampling);
 }
 
 int main(int argc, char** argv) {
@@ -148,8 +185,7 @@ int main(int argc, char** argv) {
         if (cmd == "inspect" && argc == 3) return inspect(argv[2]);
         if (cmd == "verify" && argc == 4) return verify_cmd(argv[2], argv[3]);
         if (cmd == "tokenize" && argc == 4) return tokenize_cmd(argv[2], argv[3]);
-        if (cmd == "generate" && (argc == 4 || argc == 5))
-            return generate_cmd(argv[2], argv[3], argc == 5 ? std::strtoul(argv[4], nullptr, 10) : 32);
+        if (cmd == "generate") return generate_main(argc, argv);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "error: %s\n", e.what());
         return 1;
@@ -158,6 +194,7 @@ int main(int argc, char** argv) {
                  "usage: engine inspect <file.bin>\n"
                  "       engine verify <model.bin> <reference.bin>\n"
                  "       engine tokenize <tokenizer.bin> <text>\n"
-                 "       engine generate <model dir> <prompt> [n_tokens]\n");
+                 "       engine generate <model dir> <prompt> [n_tokens]\n"
+                 "                       [--temp T] [--top-k K] [--top-p P] [--seed S]\n");
     return 2;
 }

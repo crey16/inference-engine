@@ -3,9 +3,10 @@
 //   engine verify <model.bin> <reference.bin>  compare our output with the reference
 //   engine tokenize <tokenizer.bin> <text>     show the token ids and pieces of a text
 //   engine generate <model dir> <prompt> [n] [--temp T] [--top-k K] [--top-p P] [--seed S]
+//                                              [--threads N]
 //                                              continue a prompt with n tokens (default 32);
 //                                              greedy unless --temp is above 0
-//   engine bench <model dir> [--prompt N] [--gen N] [--runs R] [--compare]
+//   engine bench <model dir> [--prompt N] [--gen N] [--runs R] [--compare] [--threads N]
 //                                              time prefill and decode (--compare: also without the KV cache)
 #include <chrono>
 #include <cstdio>
@@ -15,15 +16,35 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
+
 #include "model.h"
+#include "ops.h"
 #include "tokenizer.h"
 #include "unicode.h"
 #include "verify.h"
 #include "weights.h"
 
 using engine::DType;
+
+// Default thread count: the performance cores. On Apple silicon the
+// efficiency cores are much slower, and with work split evenly every thread
+// waits for the slowest one, so using them makes things slower, not faster.
+static size_t default_threads() {
+#if defined(__APPLE__)
+    int perf = 0;
+    size_t len = sizeof perf;
+    if (sysctlbyname("hw.perflevel0.physicalcpu", &perf, &len, nullptr, 0) == 0 && perf > 0)
+        return static_cast<size_t>(perf);
+#endif
+    const unsigned n = std::thread::hardware_concurrency();
+    return n > 0 ? n : 1;
+}
 using engine::WeightFile;
 
 static int inspect(const std::string& path) {
@@ -171,6 +192,7 @@ static int generate_main(int argc, char** argv) {
         else if (a == "--top-k") sampling.top_k = std::stoul(value());
         else if (a == "--top-p") sampling.top_p = std::stof(value());
         else if (a == "--seed") { sampling.seed = std::stoull(value()); seed_given = true; }
+        else if (a == "--threads") engine::set_num_threads(std::stoul(value()));
         else if (a.rfind("--", 0) == 0) throw std::runtime_error("unknown option " + a);
         else positional.push_back(a);
     }
@@ -203,6 +225,7 @@ static int bench_cmd(int argc, char** argv) {
         else if (a == "--gen") n_gen = value();
         else if (a == "--runs") runs = value();
         else if (a == "--compare") compare = true;
+        else if (a == "--threads") engine::set_num_threads(value());
         else throw std::runtime_error("unknown option " + a);
     }
     if (n_prompt == 0 || n_gen == 0 || runs == 0) throw std::runtime_error("values must be > 0");
@@ -242,9 +265,9 @@ static int bench_cmd(int argc, char** argv) {
         return std::make_pair(seconds(t0, t1), seconds(t1, t2));
     };
 
-    std::printf("model %s: %u layers, hidden %u; prompt %zu tokens, generate %zu, %zu runs (median)\n",
+    std::printf("model %s: %u layers, hidden %u; prompt %zu tokens, generate %zu, %zu runs (median), %zu threads\n",
                 dir.c_str(), model.config().n_layers, model.config().hidden_size, n_prompt, n_gen,
-                runs);
+                runs, engine::num_threads());
     cached_run();  // warm-up
     std::vector<double> prefill, decode;
     for (size_t r = 0; r < runs; ++r) {
@@ -277,6 +300,7 @@ static int bench_cmd(int argc, char** argv) {
 int main(int argc, char** argv) {
     try {
         const std::string cmd = argc > 1 ? argv[1] : "";
+        engine::set_num_threads(default_threads());  // --threads overrides
         if (cmd == "inspect" && argc == 3) return inspect(argv[2]);
         if (cmd == "verify" && argc == 4) return verify_cmd(argv[2], argv[3]);
         if (cmd == "tokenize" && argc == 4) return tokenize_cmd(argv[2], argv[3]);
@@ -291,7 +315,9 @@ int main(int argc, char** argv) {
                  "       engine verify <model.bin> <reference.bin>\n"
                  "       engine tokenize <tokenizer.bin> <text>\n"
                  "       engine generate <model dir> <prompt> [n_tokens]\n"
-                 "                       [--temp T] [--top-k K] [--top-p P] [--seed S]\n"
-                 "       engine bench <model dir> [--prompt N] [--gen N] [--runs R] [--compare]\n");
+                 "                       [--temp T] [--top-k K] [--top-p P] [--seed S] [--threads N]\n"
+                 "       engine bench <model dir> [--prompt N] [--gen N] [--runs R] [--compare]\n"
+                 "                    [--threads N]\n"
+                 "  Threads default to the number of performance cores.\n");
     return 2;
 }

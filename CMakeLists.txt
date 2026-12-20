@@ -19,3 +19,41 @@ target_compile_options(engine_core PUBLIC -Wall -Wextra -Wpedantic)
 
 add_executable(engine src/main.cpp)
 target_link_libraries(engine PRIVATE engine_core)
+
+# ---------------------------------------------------------------------------
+# Tests (GoogleTest). Turn off with -DENGINE_BUILD_TESTS=OFF.
+# Run: ctest --test-dir build              (everything)
+#      ctest --test-dir build -LE slow     (skip the real-model test)
+# ---------------------------------------------------------------------------
+option(ENGINE_BUILD_TESTS "Build the unit and integration tests" ON)
+
+if(ENGINE_BUILD_TESTS)
+  # REVIEW(fetchcontent): CMake downloads GoogleTest at configure time and
+  # builds it as part of this project. Pinning a release (and its hash) means
+  # everyone gets the same version, with nothing to install by hand.
+  include(FetchContent)
+  FetchContent_Declare(googletest
+    URL https://github.com/google/googletest/releases/download/v1.17.0/googletest-1.17.0.tar.gz
+    URL_HASH SHA256=65fab701d9829d38cb77c14acdc431d2108bfdbf8979e40eb8ae567edf10b27c
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+  set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
+  FetchContent_MakeAvailable(googletest)
+
+  enable_testing()
+  include(GoogleTest)
+
+  # Fast tests: math ops, weight loading, and the tiny fixture end to end.
+  add_executable(engine_tests
+    tests/ops_test.cpp
+    tests/weights_test.cpp
+    tests/model_test.cpp)
+  target_link_libraries(engine_tests PRIVATE engine_core GTest::gtest_main)
+  target_compile_definitions(engine_tests PRIVATE ENGINE_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+  gtest_discover_tests(engine_tests)
+
+  # Slow test: the real SmolLM2-135M (skips itself if models/ is absent).
+  add_executable(engine_real_model_test tests/real_model_test.cpp)
+  target_link_libraries(engine_real_model_test PRIVATE engine_core GTest::gtest_main)
+  target_compile_definitions(engine_real_model_test PRIVATE ENGINE_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+  gtest_discover_tests(engine_real_model_test PROPERTIES LABELS slow)
+endif()

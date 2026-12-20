@@ -1,0 +1,101 @@
+// End-to-end tests of the forward pass on the tiny random model.
+#include <gtest/gtest.h>
+
+#include <stdexcept>
+#include <vector>
+
+#include "model.h"
+#include "test_paths.h"
+#include "verify.h"
+#include "weights.h"
+
+namespace engine {
+namespace {
+
+// REVIEW(fixture): A test fixture is a class whose members every TEST_F in
+// the group can use. SetUpTestSuite runs once for the whole group, so the
+// files are loaded once rather than in every test.
+class TinyModel : public ::testing::Test {
+protected:
+    static void SetUpTestSuite() {
+        weights_ = new WeightFile(test::kTinyModel);
+        reference_ = new WeightFile(test::kTinyReference);
+        model_ = new Model(*weights_);
+    }
+    static void TearDownTestSuite() {
+        delete model_;       // the model points into weights_, so delete it first
+        delete reference_;
+        delete weights_;
+    }
+
+    // Token ids of the reference's longest prompt (17 tokens).
+    static std::vector<int32_t> long_prompt() {
+        const TensorView& t = reference_->get("prompt2/input_ids");
+        return std::vector<int32_t>(t.i32(), t.i32() + t.num_elements());
+    }
+
+    static WeightFile* weights_;
+    static WeightFile* reference_;
+    static Model* model_;
+};
+
+WeightFile* TinyModel::weights_ = nullptr;
+WeightFile* TinyModel::reference_ = nullptr;
+Model* TinyModel::model_ = nullptr;
+
+TEST_F(TinyModel, MatchesPyTorchReference) {
+    const VerifyReport report = verify(*model_, *reference_, kGreedyTokens);
+    ASSERT_EQ(report.prompts.size(), 3u);
+    EXPECT_TRUE(report.passed(kLogitTolerance)) << format_report(report);
+    // The tiny model currently agrees to about 3e-6. A much tighter bound than
+    // the pass tolerance catches small regressions the pass check would miss.
+    EXPECT_LT(report.max_logit_diff, 1e-4f) << format_report(report);
+    for (const PromptReport& p : report.prompts)
+        for (float d : p.hidden_diffs) EXPECT_LT(d, 1e-4f);
+}
+
+// REVIEW(causal-test): With a causal mask, the result at position t depends
+// only on tokens 0..t. So running a prefix of the prompt must give the same
+// rows as running the whole prompt. The KV cache relies on exactly this: it
+// keeps earlier positions' work instead of recomputing it.
+TEST_F(TinyModel, EarlierPositionsIgnoreLaterTokens) {
+    const std::vector<int32_t> full = long_prompt();
+    const std::vector<int32_t> prefix(full.begin(), full.begin() + 10);
+
+    const Matrix all = model_->forward(full);
+    const Matrix part = model_->forward(prefix);
+    ASSERT_EQ(part.rows, 10u);
+    for (size_t t = 0; t < part.rows; ++t)
+        for (size_t j = 0; j < part.cols; ++j)
+            ASSERT_NEAR(part.row(t)[j], all.row(t)[j], 1e-5f) << "position " << t;
+}
+
+TEST_F(TinyModel, LastOnlyEqualsLastRow) {
+    const std::vector<int32_t> ids = long_prompt();
+    const Matrix all = model_->forward(ids);
+    const Matrix last = model_->forward(ids, /*last_only=*/true);
+    ASSERT_EQ(last.rows, 1u);
+    ASSERT_EQ(last.cols, all.cols);
+    for (size_t j = 0; j < last.cols; ++j)
+        EXPECT_NEAR(last.row(0)[j], all.row(all.rows - 1)[j], 1e-5f);
+}
+
+TEST_F(TinyModel, GenerateKeepsPromptAndAppendsTokens) {
+    const std::vector<int32_t> ids = {5, 17, 42};
+    const std::vector<int32_t> out = model_->generate_greedy(ids, 4);
+    ASSERT_EQ(out.size(), 7u);
+    for (size_t i = 0; i < ids.size(); ++i) EXPECT_EQ(out[i], ids[i]);
+    for (int32_t id : out) {
+        EXPECT_GE(id, 0);
+        EXPECT_LT(id, 320);
+    }
+}
+
+TEST_F(TinyModel, RejectsBadInput) {
+    EXPECT_THROW(model_->forward({}), std::runtime_error);
+    EXPECT_THROW(model_->forward({1, 2, 320}), std::runtime_error);  // vocab is 0..319
+    EXPECT_THROW(model_->forward({-1}), std::runtime_error);
+}
+
+}  // namespace
+}  // namespace engine

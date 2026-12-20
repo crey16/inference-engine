@@ -10,6 +10,13 @@
 
 namespace engine {
 
+// Largest logit difference we accept. Our sums run in a different order from
+// PyTorch's, so float rounding differs slightly; real bugs are far larger.
+// Shared by `engine verify` and the tests so they can never disagree.
+constexpr float kLogitTolerance = 1e-2f;
+// Generated tokens compared per prompt (generation without a KV cache is slow).
+constexpr size_t kGreedyTokens = 8;
+
 struct PromptReport {
     size_t n_tokens = 0;
     float max_logit_diff = 0.0f;      // largest |ours - reference| over all logits

@@ -57,23 +57,18 @@ static int inspect(const std::string& path) {
     return 0;
 }
 
-// Largest logit difference we accept. Our sums run in a different order from
-// PyTorch's, so float rounding differs slightly; real bugs are far larger.
-static const float kLogitTolerance = 1e-2f;
-static const size_t kGreedyTokens = 8;
-
 static int verify_cmd(const std::string& model_path, const std::string& reference_path) {
     WeightFile weights(model_path);
     WeightFile reference(reference_path);
     engine::Model model(weights);
 
     const auto start = std::chrono::steady_clock::now();
-    engine::VerifyReport report = engine::verify(model, reference, kGreedyTokens);
+    engine::VerifyReport report = engine::verify(model, reference, engine::kGreedyTokens);
     const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
 
     std::printf("%s", engine::format_report(report).c_str());
-    const bool ok = report.passed(kLogitTolerance);
-    std::printf("%s (tolerance %.0e, %.1f s)\n", ok ? "PASS" : "FAIL", kLogitTolerance,
+    const bool ok = report.passed(engine::kLogitTolerance);
+    std::printf("%s (tolerance %.0e, %.1f s)\n", ok ? "PASS" : "FAIL", engine::kLogitTolerance,
                 elapsed.count());
     return ok ? 0 : 1;
 }

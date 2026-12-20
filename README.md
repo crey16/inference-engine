@@ -41,12 +41,25 @@ cmake --build build
 the reference. A tiny random model for fast tests lives in `tests/fixtures/tiny/`
 (regenerate with `python tools/make_test_fixture.py` from inside `tools/`).
 
+## Tests
+
+```sh
+ctest --test-dir build             # all tests (the real-model one needs models/smollm2-135m)
+ctest --test-dir build -LE slow    # fast tests only
+```
+
+Unit tests for the math operations and the loader, plus end-to-end checks against PyTorch
+on the tiny fixture and on SmolLM2-135M. GoogleTest is downloaded automatically. See
+`docs/testing.md`.
+
 ## Layout
 
 | Path | What |
 |---|---|
 | `src/` | The engine |
 | `tools/export_weights.py` | Converts a Hugging Face model into the engine's file format |
+| `tests/` | GoogleTest unit and integration tests, and the tiny fixture |
 | `docs/weight-format.md` | Design doc for the file format |
+| `docs/testing.md` | Design doc for the tests |
 | `docs/review/` | Study notes and self-check questions, one per concept |
 | `models/` | Exported models (not in git) |

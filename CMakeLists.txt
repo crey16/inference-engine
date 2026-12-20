@@ -13,7 +13,9 @@ add_library(engine_core
   src/weights.cpp
   src/ops.cpp
   src/model.cpp
-  src/verify.cpp)
+  src/verify.cpp
+  src/unicode.cpp
+  src/tokenizer.cpp)
 target_include_directories(engine_core PUBLIC src)
 target_compile_options(engine_core PUBLIC -Wall -Wextra -Wpedantic)
 
@@ -46,7 +48,9 @@ if(ENGINE_BUILD_TESTS)
   add_executable(engine_tests
     tests/ops_test.cpp
     tests/weights_test.cpp
-    tests/model_test.cpp)
+    tests/model_test.cpp
+    tests/unicode_test.cpp
+    tests/tokenizer_test.cpp)
   target_link_libraries(engine_tests PRIVATE engine_core GTest::gtest_main)
   target_compile_definitions(engine_tests PRIVATE ENGINE_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
   gtest_discover_tests(engine_tests)

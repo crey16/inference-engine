@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "model.h"
+#include "ops.h"
 #include "test_paths.h"
 #include "verify.h"
 #include "weights.h"
@@ -173,6 +174,19 @@ TEST_F(TinyModel, CacheCapacityAndClear) {
     const Matrix again = model_->forward({1, 2, 3}, cache, true);
     const Matrix fresh = model_->forward({1, 2, 3}, true);
     for (size_t j = 0; j < fresh.cols; ++j) EXPECT_FLOAT_EQ(again.row(0)[j], fresh.row(0)[j]);
+}
+
+TEST_F(TinyModel, ThreadedForwardIsIdentical) {
+    const std::vector<int32_t> ids = long_prompt();
+    set_num_threads(1);
+    const Matrix one = model_->forward(ids);
+    const std::vector<int32_t> gen_one = model_->generate_greedy(ids, 10);
+    set_num_threads(4);
+    const Matrix four = model_->forward(ids);
+    const std::vector<int32_t> gen_four = model_->generate_greedy(ids, 10);
+    set_num_threads(1);
+    EXPECT_EQ(four.data, one.data);  // bit-identical, see ParallelLinear test
+    EXPECT_EQ(gen_four, gen_one);
 }
 
 TEST_F(TinyModel, RejectsBadInput) {

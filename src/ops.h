@@ -11,6 +11,12 @@
 
 namespace engine {
 
+// Number of threads the ops may use (including the caller). Default 1.
+// Results are identical for any thread count: each output value is computed
+// by exactly one thread, in the same order.
+void set_num_threads(size_t n);
+size_t num_threads();
+
 // y = x * W^T. `W` is [out_features, x.cols], row-major (Hugging Face layout).
 // Returns [x.rows, out_features]. This is where almost all the time goes.
 Matrix linear(const Matrix& x, const float* W, size_t out_features);

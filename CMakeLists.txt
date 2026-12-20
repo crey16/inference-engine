@@ -16,8 +16,11 @@ add_library(engine_core
   src/verify.cpp
   src/unicode.cpp
   src/tokenizer.cpp
-  src/sampler.cpp)
+  src/sampler.cpp
+  src/thread_pool.cpp)
 target_include_directories(engine_core PUBLIC src)
+find_package(Threads REQUIRED)
+target_link_libraries(engine_core PUBLIC Threads::Threads)
 target_compile_options(engine_core PUBLIC -Wall -Wextra -Wpedantic)
 
 add_executable(engine src/main.cpp)
@@ -52,7 +55,8 @@ if(ENGINE_BUILD_TESTS)
     tests/model_test.cpp
     tests/unicode_test.cpp
     tests/tokenizer_test.cpp
-    tests/sampler_test.cpp)
+    tests/sampler_test.cpp
+    tests/thread_pool_test.cpp)
   target_link_libraries(engine_tests PRIVATE engine_core GTest::gtest_main)
   target_compile_definitions(engine_tests PRIVATE ENGINE_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
   gtest_discover_tests(engine_tests)

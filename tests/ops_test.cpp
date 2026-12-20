@@ -22,6 +22,21 @@ Matrix make(size_t rows, size_t cols, std::vector<float> values) {
     return m;
 }
 
+// The SIMD dot product handles 16, then 4, then 1 element at a time, so every
+// length from 0 to 100 exercises a different mix of those paths.
+TEST(Dot, AllLengthsMatchDoublePrecision) {
+    std::vector<float> a(100), b(100);
+    for (size_t i = 0; i < 100; ++i) {
+        a[i] = std::sin(0.7f * static_cast<float>(i) + 0.3f);
+        b[i] = std::cos(1.3f * static_cast<float>(i));
+    }
+    for (size_t n = 0; n <= 100; ++n) {
+        double expected = 0.0;
+        for (size_t i = 0; i < n; ++i) expected += double(a[i]) * double(b[i]);
+        EXPECT_NEAR(dot(a.data(), b.data(), n), expected, 1e-5) << "n = " << n;
+    }
+}
+
 TEST(Dot, MatchesHandComputation) {
     const float a[] = {1, 2, 3};
     const float b[] = {4, 5, 6};

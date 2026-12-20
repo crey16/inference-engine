@@ -173,13 +173,15 @@ Matrix Model::forward(const std::vector<int32_t>& ids, bool last_only,
     return linear(normed, lm_head_, config_.vocab_size);
 }
 
-std::vector<int32_t> Model::generate_greedy(std::vector<int32_t> ids, size_t n_new) const {
+std::vector<int32_t> Model::generate_greedy(std::vector<int32_t> ids, size_t n_new,
+                                            const std::function<bool(int32_t)>& on_token) const {
     for (size_t step = 0; step < n_new; ++step) {
         Matrix logits = forward(ids, /*last_only=*/true);
         const float* row = logits.row(0);
         size_t best = 0;
         for (size_t i = 1; i < logits.cols; ++i) if (row[i] > row[best]) best = i;
         ids.push_back(static_cast<int32_t>(best));
+        if (on_token && !on_token(ids.back())) break;
     }
     return ids;
 }

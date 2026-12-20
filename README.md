@@ -3,8 +3,9 @@
 A small LLM inference engine written from scratch in C++. It loads a Llama-architecture
 model's weights and generates text with no machine learning library.
 
-Status: the forward pass matches the reference implementation. Generation is greedy and
-recomputes everything each step; the KV cache is next.
+Status: the forward pass matches the reference implementation, and a hand-written BPE
+tokenizer matches Hugging Face's exactly, so the engine generates text from a text prompt.
+Generation is greedy and recomputes everything each step; the KV cache is next.
 
 ## Setup (macOS)
 
@@ -25,8 +26,8 @@ pip install -r tools/requirements.txt
 python tools/export_weights.py --model HuggingFaceTB/SmolLM2-135M --out models/smollm2-135m
 ```
 
-This downloads the model (about 270 MB) and writes `model.bin`, `reference.bin` and the
-tokenizer files into `models/smollm2-135m/`.
+This downloads the model (about 270 MB) and writes `model.bin`, `reference.bin`,
+`tokenizer.bin` and the original tokenizer files into `models/smollm2-135m/`.
 
 ## Build and run
 
@@ -35,6 +36,8 @@ cmake -S . -B build
 cmake --build build
 ./build/engine inspect models/smollm2-135m/model.bin
 ./build/engine verify models/smollm2-135m/model.bin models/smollm2-135m/reference.bin
+./build/engine tokenize models/smollm2-135m/tokenizer.bin "Hello, world!"
+./build/engine generate models/smollm2-135m "The capital of France is" 20
 ```
 
 `verify` runs the forward pass on the exported test prompts and compares every logit with
@@ -58,9 +61,12 @@ on the tiny fixture and on SmolLM2-135M. GoogleTest is downloaded automatically.
 |---|---|
 | `src/` | The engine |
 | `tools/export_weights.py` | Converts a Hugging Face model into the engine's file format |
+| `tools/export_tokenizer.py` | Converts `tokenizer.json` into `tokenizer.bin`, and writes tokenizer test cases |
+| `tools/gen_unicode_tables.py` | Generates the Unicode letter/number tables in `src/unicode_tables.inc` |
 | `tests/` | GoogleTest unit and integration tests, and the tiny fixture |
 | `docs/weight-format.md` | Design doc for the file format |
 | `docs/forward-pass.md` | Design doc for the forward pass |
 | `docs/testing.md` | Design doc for the tests |
+| `docs/tokenizer.md` | Design doc for the tokenizer |
 | `docs/review/` | Study notes and self-check questions, one per concept |
 | `models/` | Exported models (not in git) |

@@ -1,12 +1,17 @@
 // Command-line entry point.
 //   engine inspect <file.bin>                  print the config and tensor table
 //   engine verify <model.bin> <reference.bin>  compare our output with the reference
+//   engine tokenize <tokenizer.bin> <text>     show the token ids and pieces of a text
+//   engine generate <model dir> <prompt> [n]   continue a prompt with n tokens (default 32)
 #include <chrono>
 #include <cstdio>
 #include <exception>
+#include <cstdlib>
 #include <string>
 
 #include "model.h"
+#include "tokenizer.h"
+#include "unicode.h"
 #include "verify.h"
 #include "weights.h"
 
@@ -73,17 +78,86 @@ static int verify_cmd(const std::string& model_path, const std::string& referenc
     return ok ? 0 : 1;
 }
 
+static int tokenize_cmd(const std::string& tokenizer_path, const std::string& text) {
+    engine::Tokenizer tok(tokenizer_path);
+    const std::vector<int32_t> ids = tok.encode(text);
+    for (int32_t id : ids) {
+        // Show each piece with invisible characters made visible.
+        const std::string& bytes = tok.token_bytes(id);
+        bool valid = true;
+        for (size_t pos = 0; pos < bytes.size();) {
+            const engine::DecodedChar c = engine::decode_utf8(bytes, pos);
+            if (c.code_point == engine::kInvalidCodePoint) valid = false;
+            pos += c.length;
+        }
+        std::string shown;
+        if (!valid) {  // part of a multi-byte character: show the raw bytes
+            char hex[8];
+            for (unsigned char b : bytes) {
+                std::snprintf(hex, sizeof hex, "<%02X>", b);
+                shown += hex;
+            }
+        }
+        for (char c : valid ? bytes : std::string()) {
+            if (c == ' ') shown += "\u2423";        // ␣
+            else if (c == '\n') shown += "\\n";
+            else if (c == '\t') shown += "\\t";
+            else shown += c;
+        }
+        std::printf("%6d  %s\n", id, shown.c_str());
+    }
+    std::printf("%zu tokens\n", ids.size());
+    return 0;
+}
+
+static int generate_cmd(const std::string& dir, const std::string& prompt, size_t n_new) {
+    WeightFile weights(dir + "/model.bin");
+    engine::Model model(weights);
+    engine::Tokenizer tok(dir + "/tokenizer.bin");
+    const int32_t eos = static_cast<int32_t>(model.config().eos_token_id);
+
+    const std::vector<int32_t> ids = tok.encode(prompt);
+    std::printf("%s", prompt.c_str());
+    std::fflush(stdout);
+
+    // A token can end partway through a multi-byte character, so hold bytes
+    // back until the character is complete.
+    std::string pending;
+    size_t produced = 0;
+    const auto start = std::chrono::steady_clock::now();
+    model.generate_greedy(ids, n_new, [&](int32_t id) {
+        ++produced;
+        if (id == eos) return false;
+        pending += tok.token_bytes(id);
+        const size_t ready = engine::complete_utf8_prefix(pending);
+        std::fwrite(pending.data(), 1, ready, stdout);
+        std::fflush(stdout);
+        pending.erase(0, ready);
+        return true;
+    });
+    std::fwrite(pending.data(), 1, pending.size(), stdout);
+    const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
+    std::fprintf(stderr, "\n[%zu prompt tokens, %zu generated in %.1f s, %.2f tokens/s]\n",
+                 ids.size(), produced, elapsed.count(), produced / elapsed.count());
+    return 0;
+}
+
 int main(int argc, char** argv) {
     try {
         const std::string cmd = argc > 1 ? argv[1] : "";
         if (cmd == "inspect" && argc == 3) return inspect(argv[2]);
         if (cmd == "verify" && argc == 4) return verify_cmd(argv[2], argv[3]);
+        if (cmd == "tokenize" && argc == 4) return tokenize_cmd(argv[2], argv[3]);
+        if (cmd == "generate" && (argc == 4 || argc == 5))
+            return generate_cmd(argv[2], argv[3], argc == 5 ? std::strtoul(argv[4], nullptr, 10) : 32);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "error: %s\n", e.what());
         return 1;
     }
     std::fprintf(stderr,
                  "usage: engine inspect <file.bin>\n"
-                 "       engine verify <model.bin> <reference.bin>\n");
+                 "       engine verify <model.bin> <reference.bin>\n"
+                 "       engine tokenize <tokenizer.bin> <text>\n"
+                 "       engine generate <model dir> <prompt> [n_tokens]\n");
     return 2;
 }

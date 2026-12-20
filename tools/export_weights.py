@@ -6,6 +6,7 @@ Writes into --out:
   reference.bin   token ids, logits and hidden states from the reference
                   implementation, used to test the C++ engine
   tokenizer/      the tokenizer files, copied for later use
+  tokenizer.bin   the tokenizer in the engine's format (tools/export_tokenizer.py)
 
 File layout is described in docs/weight-format.md.
 
@@ -198,6 +199,11 @@ def main() -> None:
     export_model(model, args.out)
     export_reference(model, [tokenizer(p)["input_ids"] for p in PROMPTS], args.out)
     tokenizer.save_pretrained(args.out / "tokenizer")
+
+    import export_tokenizer
+    tok_json = args.out / "tokenizer" / "tokenizer.json"
+    export_tokenizer.write_bin(args.out / "tokenizer.bin",
+                               *export_tokenizer.convert(export_tokenizer.load(tok_json)))
 
     for i, prompt in enumerate(PROMPTS):
         print(f"prompt{i}: {prompt!r} -> {tokenizer(prompt)['input_ids']}")

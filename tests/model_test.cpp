@@ -91,6 +91,20 @@ TEST_F(TinyModel, GenerateKeepsPromptAndAppendsTokens) {
     }
 }
 
+TEST_F(TinyModel, CallbackSeesEachTokenAndCanStop) {
+    const std::vector<int32_t> ids = {5, 17, 42};
+    const std::vector<int32_t> full = model_->generate_greedy(ids, 4);
+    std::vector<int32_t> seen;
+    const std::vector<int32_t> stopped = model_->generate_greedy(ids, 4, [&](int32_t id) {
+        seen.push_back(id);
+        return seen.size() < 2;  // stop after the second token
+    });
+    ASSERT_EQ(seen.size(), 2u);
+    EXPECT_EQ(stopped.size(), ids.size() + 2);
+    EXPECT_EQ(seen[0], full[3]);
+    EXPECT_EQ(seen[1], full[4]);
+}
+
 TEST_F(TinyModel, RejectsBadInput) {
     EXPECT_THROW(model_->forward({}), std::runtime_error);
     EXPECT_THROW(model_->forward({1, 2, 320}), std::runtime_error);  // vocab is 0..319

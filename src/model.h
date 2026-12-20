@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 #include "tensor.h"
@@ -31,7 +32,12 @@ public:
     // Greedy decoding: repeatedly append the highest-scoring next token.
     // Recomputes the whole sequence every step. Slow on purpose for now; the
     // KV cache fixes this.
-    std::vector<int32_t> generate_greedy(std::vector<int32_t> ids, size_t n_new) const;
+    //
+    // If `on_token` is given it is called with each new token as soon as it is
+    // chosen; returning false stops generation early (e.g. at end-of-text).
+    std::vector<int32_t> generate_greedy(
+        std::vector<int32_t> ids, size_t n_new,
+        const std::function<bool(int32_t)>& on_token = nullptr) const;
 
 private:
     struct Layer {

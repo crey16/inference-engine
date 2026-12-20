@@ -60,6 +60,7 @@ on the tiny fixture and on SmolLM2-135M. GoogleTest is downloaded automatically.
 | `tools/export_weights.py` | Converts a Hugging Face model into the engine's file format |
 | `tests/` | GoogleTest unit and integration tests, and the tiny fixture |
 | `docs/weight-format.md` | Design doc for the file format |
+| `docs/forward-pass.md` | Design doc for the forward pass |
 | `docs/testing.md` | Design doc for the tests |
 | `docs/review/` | Study notes and self-check questions, one per concept |
 | `models/` | Exported models (not in git) |

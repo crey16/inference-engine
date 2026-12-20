@@ -1,5 +1,6 @@
 #include "model.h"
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 #include <string>
@@ -24,6 +25,14 @@ void add_in_place(Matrix& a, const Matrix& b) {
 }
 
 }  // namespace
+
+KVCache::KVCache(const ModelConfig& config, size_t capacity) : capacity_(capacity) {
+    const size_t kv_dim = config.n_kv_heads * (config.hidden_size / config.n_heads);
+    for (uint32_t i = 0; i < config.n_layers; ++i) {
+        k_.emplace_back(capacity, kv_dim);
+        v_.emplace_back(capacity, kv_dim);
+    }
+}
 
 Model::Model(const WeightFile& file) : config_(file.config()) {
     const uint64_t H = config_.hidden_size;
@@ -75,8 +84,9 @@ Model::Model(const WeightFile& file) : config_(file.config()) {
 //   4. Output the weighted average of the values.
 // This is done n_heads times in parallel on separate slices of the vector, so
 // different heads can look for different things.
-Matrix Model::attention(const Matrix& x, const Layer& layer) const {
-    const size_t T = x.rows;
+Matrix Model::attention(const Matrix& x, const Layer& layer, Matrix& k_cache, Matrix& v_cache,
+                        size_t start_pos) const {
+    const size_t T = x.rows;  // new tokens, at positions start_pos .. start_pos + T - 1
     const size_t n_heads = config_.n_heads;
     const size_t hd = head_dim_;
 
@@ -84,40 +94,46 @@ Matrix Model::attention(const Matrix& x, const Layer& layer) const {
     Matrix k = linear(x, layer.k_proj, kv_dim_);
     Matrix v = linear(x, layer.v_proj, kv_dim_);
 
-    // Position information enters here and only here.
+    // Position information enters here and only here. Positions are absolute,
+    // so a token gets the same rotation whether it arrives alone or in a batch.
     for (size_t t = 0; t < T; ++t) {
+        const size_t pos = start_pos + t;
         for (size_t h = 0; h < n_heads; ++h)
-            apply_rope(q.row(t) + h * hd, hd, t, inv_freq_.data());
+            apply_rope(q.row(t) + h * hd, hd, pos, inv_freq_.data());
         for (size_t h = 0; h < config_.n_kv_heads; ++h)
-            apply_rope(k.row(t) + h * hd, hd, t, inv_freq_.data());
+            apply_rope(k.row(t) + h * hd, hd, pos, inv_freq_.data());
+        // Append this token's key and value to the cache.
+        std::copy(k.row(t), k.row(t) + kv_dim_, k_cache.row(pos));
+        std::copy(v.row(t), v.row(t) + kv_dim_, v_cache.row(pos));
     }
 
     // REVIEW(gqa): "Grouped-query attention". There are fewer key/value heads
     // than query heads (3 versus 9 in SmolLM2-135M), so several query heads
-    // share one key/value head. It shrinks k and v, which matters later
+    // share one key/value head. It shrinks k and v, which matters
     // because k and v are exactly what the KV cache stores.
     const size_t group = n_heads / config_.n_kv_heads;
     const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
 
     Matrix out(T, config_.hidden_size);
-    std::vector<float> scores(T);
+    std::vector<float> scores(start_pos + T);
     for (size_t h = 0; h < n_heads; ++h) {
         const size_t kv_h = h / group;
         for (size_t t = 0; t < T; ++t) {
+            const size_t pos = start_pos + t;
             const float* q_vec = q.row(t) + h * hd;
 
-            // REVIEW(causal-mask): s only runs up to t. A token may look at
+            // REVIEW(causal-mask): s only runs up to pos. A token may look at
             // itself and at earlier tokens, never at later ones. That is what
             // makes the model usable for generation, and it is also why
-            // earlier tokens' results never change when a token is appended.
-            // Hold on to that fact; the KV cache depends on it.
-            for (size_t s = 0; s <= t; ++s)
-                scores[s] = dot(q_vec, k.row(s) + kv_h * hd, hd) * scale;
-            softmax(scores.data(), t + 1);
+            // earlier tokens' keys and values never change when a token is
+            // appended, which is what makes the KV cache valid.
+            for (size_t s = 0; s <= pos; ++s)
+                scores[s] = dot(q_vec, k_cache.row(s) + kv_h * hd, hd) * scale;
+            softmax(scores.data(), pos + 1);
 
             float* out_vec = out.row(t) + h * hd;
-            for (size_t s = 0; s <= t; ++s) {
-                const float* v_vec = v.row(s) + kv_h * hd;
+            for (size_t s = 0; s <= pos; ++s) {
+                const float* v_vec = v_cache.row(s) + kv_h * hd;
                 for (size_t i = 0; i < hd; ++i) out_vec[i] += scores[s] * v_vec[i];
             }
         }
@@ -142,8 +158,18 @@ Matrix Model::mlp(const Matrix& x, const Layer& layer) const {
 // running vector instead of replacing it.
 Matrix Model::forward(const std::vector<int32_t>& ids, bool last_only,
                       std::vector<Matrix>* hidden_out) const {
+    KVCache cache(config_, ids.size());
+    return forward(ids, cache, last_only, hidden_out);
+}
+
+Matrix Model::forward(const std::vector<int32_t>& ids, KVCache& cache, bool last_only,
+                      std::vector<Matrix>* hidden_out) const {
     if (ids.empty()) throw std::runtime_error("forward() needs at least one token");
-    if (ids.size() > config_.max_position_embeddings)
+    if (cache.k_.size() != layers_.size() || cache.k_[0].cols != kv_dim_)
+        throw std::runtime_error("KV cache was made for a different model");
+    const size_t start = cache.size();
+    if (start + ids.size() > cache.capacity()) throw std::runtime_error("KV cache is full");
+    if (start + ids.size() > config_.max_position_embeddings)
         throw std::runtime_error("sequence is longer than the model supports");
 
     const size_t T = ids.size();
@@ -158,11 +184,14 @@ Matrix Model::forward(const std::vector<int32_t>& ids, bool last_only,
     }
     if (hidden_out) hidden_out->push_back(h);
 
-    for (const Layer& layer : layers_) {
-        add_in_place(h, attention(rmsnorm(h, layer.attn_norm, config_.rms_norm_eps), layer));
+    for (size_t li = 0; li < layers_.size(); ++li) {
+        const Layer& layer = layers_[li];
+        add_in_place(h, attention(rmsnorm(h, layer.attn_norm, config_.rms_norm_eps), layer,
+                                  cache.k_[li], cache.v_[li], start));
         add_in_place(h, mlp(rmsnorm(h, layer.mlp_norm, config_.rms_norm_eps), layer));
         if (hidden_out) hidden_out->push_back(h);
     }
+    cache.len_ = start + T;  // only once every layer has stored its keys and values
 
     Matrix normed = rmsnorm(h, final_norm_, config_.rms_norm_eps);
     if (last_only) {
@@ -173,12 +202,31 @@ Matrix Model::forward(const std::vector<int32_t>& ids, bool last_only,
     return linear(normed, lm_head_, config_.vocab_size);
 }
 
+// REVIEW(prefill-decode): Generation with a cache has two phases.
+// Prefill: the whole prompt goes through at once (T rows per matrix multiply,
+// which keeps the arithmetic units busy). Decode: one token per step, so each
+// step is a single row times every weight matrix: the time is dominated by
+// reading the weights from memory, not by arithmetic. "Time to first token"
+// measures prefill; "tokens per second" measures decode.
 std::vector<int32_t> Model::generate(std::vector<int32_t> ids, size_t n_new, Sampler& sampler,
-                                     const std::function<bool(int32_t)>& on_token) const {
+                                     const std::function<bool(int32_t)>& on_token,
+                                     bool use_cache) const {
+    if (!use_cache) {
+        for (size_t step = 0; step < n_new; ++step) {
+            const Matrix logits = forward(ids, /*last_only=*/true);  // the whole sequence
+            ids.push_back(sampler.sample(logits.row(0), logits.cols));
+            if (on_token && !on_token(ids.back())) break;
+        }
+        return ids;
+    }
+
+    KVCache cache(config_, ids.size() + n_new);
+    std::vector<int32_t> pending = ids;  // tokens not yet in the cache
     for (size_t step = 0; step < n_new; ++step) {
-        const Matrix logits = forward(ids, /*last_only=*/true);
+        const Matrix logits = forward(pending, cache, /*last_only=*/true);
         ids.push_back(sampler.sample(logits.row(0), logits.cols));
         if (on_token && !on_token(ids.back())) break;
+        pending.assign(1, ids.back());
     }
     return ids;
 }

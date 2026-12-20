@@ -1,6 +1,7 @@
 // End-to-end tests of the forward pass on the tiny random model.
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <stdexcept>
 #include <vector>
 
@@ -119,6 +120,59 @@ TEST_F(TinyModel, TemperatureZeroMatchesGreedy) {
     const std::vector<int32_t> ids = {5, 17, 42};
     Sampler greedy(SamplerConfig{});
     EXPECT_EQ(model_->generate(ids, 5, greedy), model_->generate_greedy(ids, 5));
+}
+
+// REVIEW(cache-tests): The cache is an optimization, so the test is simple:
+// it must not change any result. Feeding the prompt in pieces, or one token at
+// a time, must give the same logits as feeding it whole, and cached generation
+// must produce the same tokens as uncached.
+TEST_F(TinyModel, CacheInPiecesMatchesWholeSequence) {
+    const std::vector<int32_t> ids = long_prompt();  // 17 tokens
+    const Matrix whole = model_->forward(ids);
+
+    for (size_t chunk : {1u, 3u, 7u, 17u}) {
+        KVCache cache(model_->config(), ids.size());
+        size_t row = 0;
+        for (size_t start = 0; start < ids.size(); start += chunk) {
+            const size_t end = std::min(ids.size(), start + chunk);
+            const Matrix part = model_->forward(
+                std::vector<int32_t>(ids.begin() + start, ids.begin() + end), cache);
+            ASSERT_EQ(part.rows, end - start);
+            for (size_t t = 0; t < part.rows; ++t, ++row)
+                for (size_t j = 0; j < part.cols; ++j)
+                    ASSERT_NEAR(part.row(t)[j], whole.row(row)[j], 1e-5f)
+                        << "chunk " << chunk << ", position " << row;
+        }
+        EXPECT_EQ(cache.size(), ids.size());
+    }
+}
+
+TEST_F(TinyModel, CachedGenerationMatchesUncached) {
+    const std::vector<int32_t> ids = long_prompt();
+    Sampler a(SamplerConfig{}), b(SamplerConfig{});
+    EXPECT_EQ(model_->generate(ids, 20, a, nullptr, /*use_cache=*/true),
+              model_->generate(ids, 20, b, nullptr, /*use_cache=*/false));
+
+    SamplerConfig c;
+    c.temperature = 1.0f;
+    c.seed = 5;
+    Sampler s1(c), s2(c);
+    EXPECT_EQ(model_->generate(ids, 20, s1, nullptr, true),
+              model_->generate(ids, 20, s2, nullptr, false));
+}
+
+TEST_F(TinyModel, CacheCapacityAndClear) {
+    KVCache cache(model_->config(), 4);
+    model_->forward({1, 2, 3}, cache);
+    EXPECT_EQ(cache.size(), 3u);
+    EXPECT_THROW(model_->forward({4, 5}, cache), std::runtime_error);  // 5 > 4
+    EXPECT_EQ(cache.size(), 3u);  // a failed call leaves the cache as it was
+    cache.clear();
+    EXPECT_EQ(cache.size(), 0u);
+    // After clear, the same tokens give the same result as a fresh cache.
+    const Matrix again = model_->forward({1, 2, 3}, cache, true);
+    const Matrix fresh = model_->forward({1, 2, 3}, true);
+    for (size_t j = 0; j < fresh.cols; ++j) EXPECT_FLOAT_EQ(again.row(0)[j], fresh.row(0)[j]);
 }
 
 TEST_F(TinyModel, RejectsBadInput) {

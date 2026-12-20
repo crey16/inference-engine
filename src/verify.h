@@ -14,8 +14,8 @@ namespace engine {
 // PyTorch's, so float rounding differs slightly; real bugs are far larger.
 // Shared by `engine verify` and the tests so they can never disagree.
 constexpr float kLogitTolerance = 1e-2f;
-// Generated tokens compared per prompt (generation without a KV cache is slow).
-constexpr size_t kGreedyTokens = 8;
+// Generated tokens compared per prompt (the reference has 32).
+constexpr size_t kGreedyTokens = 32;
 
 struct PromptReport {
     size_t n_tokens = 0;

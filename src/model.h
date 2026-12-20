@@ -11,6 +11,32 @@
 
 namespace engine {
 
+// REVIEW(kv-cache): The keys and values of every earlier token, per layer.
+// With a causal mask, token t's key and value never change once computed
+// (later tokens cannot affect them), so recomputing them for every new token
+// is wasted work. The cache stores them; each step then computes q, k and v
+// for the NEW token only and attends over the stored keys and values.
+// Queries are not cached: each query is used once, by its own token.
+// Memory: 2 (k and v) x n_layers x kv_dim floats per token, which is
+// 2 x 30 x 192 x 4 bytes = 46 KB per token for SmolLM2-135M. Grouped-query
+// attention (3 kv heads instead of 9) makes this 3x smaller.
+class KVCache {
+public:
+    // Room for `capacity` tokens. Memory is allocated up front.
+    KVCache(const ModelConfig& config, size_t capacity);
+
+    size_t size() const { return len_; }          // tokens stored so far
+    size_t capacity() const { return capacity_; }
+    void clear() { len_ = 0; }
+
+private:
+    friend class Model;
+    size_t capacity_;
+    size_t len_ = 0;
+    std::vector<Matrix> k_;  // per layer: [capacity, kv_dim], rows are positions
+    std::vector<Matrix> v_;
+};
+
 class Model {
 public:
     // Keeps pointers into `weights`, which must outlive the Model.
@@ -30,9 +56,15 @@ public:
                    bool last_only = false,
                    std::vector<Matrix>* hidden_out = nullptr) const;
 
+    // Runs the forward pass on `new_ids` only, as positions cache.size(),
+    // cache.size() + 1, ...; earlier positions come from the cache, and the new
+    // keys and values are appended to it. Returns logits for the new tokens.
+    // Feeding a sequence in pieces gives the same logits as feeding it whole.
+    Matrix forward(const std::vector<int32_t>& new_ids, KVCache& cache,
+                   bool last_only = false,
+                   std::vector<Matrix>* hidden_out = nullptr) const;
+
     // Greedy decoding: repeatedly append the highest-scoring next token.
-    // Recomputes the whole sequence every step. Slow on purpose for now; the
-    // KV cache fixes this.
     //
     // If `on_token` is given it is called with each new token as soon as it is
     // chosen; returning false stops generation early (e.g. at end-of-text).
@@ -41,9 +73,12 @@ public:
         const std::function<bool(int32_t)>& on_token = nullptr) const;
 
     // Same loop, with the next token chosen by `sampler` (which may be random).
+    // With `use_cache` false every step reruns the whole sequence (the slow
+    // baseline the KV cache is measured against).
     std::vector<int32_t> generate(
         std::vector<int32_t> ids, size_t n_new, Sampler& sampler,
-        const std::function<bool(int32_t)>& on_token = nullptr) const;
+        const std::function<bool(int32_t)>& on_token = nullptr,
+        bool use_cache = true) const;
 
 private:
     struct Layer {
@@ -58,7 +93,8 @@ private:
         const float* down_proj;   // [hidden, intermediate]
     };
 
-    Matrix attention(const Matrix& x, const Layer& layer) const;
+    Matrix attention(const Matrix& x, const Layer& layer, Matrix& k_cache, Matrix& v_cache,
+                     size_t start_pos) const;
     Matrix mlp(const Matrix& x, const Layer& layer) const;
 
     ModelConfig config_;

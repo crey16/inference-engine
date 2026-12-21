@@ -2,6 +2,8 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <chrono>
+#include <thread>
 #include <cmath>
 #include <stdexcept>
 #include <vector>
@@ -34,6 +36,20 @@ TEST(ThreadPool, ReusableManyTimes) {
     for (int job = 0; job < 2000; ++job)
         pool.parallel_for(100, [&](size_t b, size_t e) { total += static_cast<long>(e - b); });
     EXPECT_EQ(total.load(), 2000L * 100);
+}
+
+// Workers spin for ~200 us, then sleep. Pause longer than that between jobs
+// so the wake-from-sleep path runs, not just the spinning one.
+TEST(ThreadPool, WakesSleepingWorkers) {
+    ThreadPool pool(4);
+    for (int round = 0; round < 5; ++round) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(3));
+        std::vector<std::atomic<int>> hits(40);
+        pool.parallel_for(40, [&](size_t b, size_t e) {
+            for (size_t i = b; i < e; ++i) ++hits[i];
+        });
+        for (auto& h : hits) ASSERT_EQ(h.load(), 1) << "round " << round;
+    }
 }
 
 TEST(ThreadPool, ExceptionReachesCaller) {

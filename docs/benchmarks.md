@@ -87,6 +87,35 @@ time and never uses Accelerate. This engine uses no libraries by design.
 - **Prefill:** faster than llama.cpp's own CPU kernels in this setup (749 to 789 versus 369 to
   464 tokens/s), but 2.3 to 3.6 times slower than llama.cpp with Accelerate.
 
+## 2026-12-21: spin-wait thread pool with chunk claiming
+Same settings as above, `tools/bench_vs_llamacpp.sh 1|6|8`, run back to back (load
+average 5 to 8, so the machine was busier than earlier in the day).
+
+| Threads | This engine prefill | This engine decode | llama.cpp plain CPU prefill | llama.cpp + Accelerate prefill | llama.cpp decode |
+|---|---|---|---|---|---|
+| 1 | 176 | **124** | 81 | 1,335 | 72 |
+| 6 | 815 | **258** | 443 | 2,600 | 195 |
+| 8 | **989** | **239** | 452 | 2,130 | 169 |
+
+Thread sweep, two passes of `engine bench --runs 5` each (prefill / decode, tokens/s):
+
+| Threads | Pass 1 | Pass 2 |
+|---|---|---|
+| 4 | 601 / 245 | 612 / 254 |
+| 6 | 794 / 250 | 813 / 258 |
+| 8 | 991 / 229 | 999 / 238 |
+| 10 | 892 / 179 | 933 / 184 |
+| 12 | 953 / 143 | 945 / 151 |
+
+Decode went from 136 to 138 tokens/s (sleeping workers) to 250 to 258 at 6 threads, and is
+now 1.3 to 1.4x llama.cpp's float32 CPU decode at every thread count tested. Prefill at 8
+threads went from 853 to about 990. Above 8 threads (the efficiency cores) decode slows
+down again; prefill does not, because chunk claiming lets the faster cores take more work.
+
+An intermediate version (spinning, but one fixed chunk per thread) was fast but erratic: 5
+threads measured 241 and then 112 tokens/s, and 8 threads 130 and 75. See
+`docs/cpu-performance.md`.
+
 ## Making the GGUF
 Homebrew installs llama.cpp's programs but not its converter. Use the converter from the
 same commit as the installed build:

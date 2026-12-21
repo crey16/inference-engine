@@ -5,14 +5,14 @@ model's weights and generates text with no machine learning library.
 
 Status: the forward pass matches the reference implementation, and a hand-written BPE
 tokenizer matches Hugging Face's exactly, so the engine generates text from a text prompt,
-greedily or with temperature / top-k / top-p sampling. A KV cache, a thread pool and ARM NEON
-SIMD bring SmolLM2-135M to about 140 tokens/s decode and 790 tokens/s prefill on an M4 Pro,
-from 0.23 tokens/s for the first version (`docs/benchmarks.md`).
+greedily or with temperature / top-k / top-p sampling. A KV cache, a spin-wait thread pool and
+ARM NEON SIMD bring SmolLM2-135M to about 250 tokens/s decode and 990 tokens/s prefill on an
+M4 Pro CPU, from 0.23 tokens/s for the first version (`docs/benchmarks.md`).
 
-Against llama.cpp on the same CPU, same model and float32 weights (identical greedy output),
-with 6 threads: decode reaches about 72% of llama.cpp's speed, and prefill is faster than
-llama.cpp's own CPU code but about 3x slower than llama.cpp using Apple's Accelerate library.
-Reproduce with `tools/bench_vs_llamacpp.sh`.
+Against llama.cpp on the same CPU, same model and float32 weights (identical greedy output):
+decode is 1.3 to 1.4x faster than llama.cpp at 1, 6 and 8 threads, and prefill is about 2x
+faster than llama.cpp's own CPU code but about 2 to 3x slower than llama.cpp using Apple's
+Accelerate library. Reproduce with `tools/bench_vs_llamacpp.sh`.
 
 ## Setup (macOS)
 

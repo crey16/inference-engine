@@ -9,6 +9,11 @@ greedily or with temperature / top-k / top-p sampling. A KV cache, a thread pool
 SIMD bring SmolLM2-135M to about 140 tokens/s decode and 790 tokens/s prefill on an M4 Pro,
 from 0.23 tokens/s for the first version (`docs/benchmarks.md`).
 
+Against llama.cpp on the same CPU, same model and float32 weights (identical greedy output),
+with 6 threads: decode reaches about 72% of llama.cpp's speed, and prefill is faster than
+llama.cpp's own CPU code but about 3x slower than llama.cpp using Apple's Accelerate library.
+Reproduce with `tools/bench_vs_llamacpp.sh`.
+
 ## Setup (macOS)
 
 ```sh
@@ -66,6 +71,7 @@ on the tiny fixture and on SmolLM2-135M. GoogleTest is downloaded automatically.
 | `src/` | The engine |
 | `tools/export_weights.py` | Converts a Hugging Face model into the engine's file format |
 | `tools/export_tokenizer.py` | Converts `tokenizer.json` into `tokenizer.bin`, and writes tokenizer test cases |
+| `tools/bench_vs_llamacpp.sh` | Benchmarks this engine against llama.cpp under matching settings |
 | `tools/gen_unicode_tables.py` | Generates the Unicode letter/number tables in `src/unicode_tables.inc` |
 | `tests/` | GoogleTest unit and integration tests, and the tiny fixture |
 | `docs/weight-format.md` | Design doc for the file format |

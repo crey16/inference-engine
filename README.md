@@ -1,86 +1,150 @@
 # inference-engine
 
-A small LLM inference engine written from scratch in C++. It loads a Llama-architecture
-model's weights and generates text with no machine learning library.
+An LLM inference engine written from scratch in C++17: about 2,000 lines, no ML or math
+libraries. It loads a Llama-architecture model ([SmolLM2](https://huggingface.co/HuggingFaceTB/SmolLM2-135M)),
+tokenizes text, and generates with a KV cache, a multithreaded SIMD matrix multiply, and
+temperature / top-k / top-p sampling.
 
-Status: the forward pass matches the reference implementation, and a hand-written BPE
-tokenizer matches Hugging Face's exactly, so the engine generates text from a text prompt,
-greedily or with temperature / top-k / top-p sampling. A KV cache, a spin-wait thread pool and
-ARM NEON SIMD bring SmolLM2-135M to about 250 tokens/s decode and 990 tokens/s prefill on an
-M4 Pro CPU, from 0.23 tokens/s for the first version (`docs/benchmarks.md`).
+On an Apple M4 Pro CPU it generates text **1.3-1.7x faster than llama.cpp** (1, 6 and 8
+threads) for the same model and float32 weights, with **byte-identical output**.
 
-Against llama.cpp on the same CPU, same model and float32 weights (identical greedy output):
-decode is 1.3 to 1.4x faster than llama.cpp at 1, 6 and 8 threads, and prefill is about 2x
-faster than llama.cpp's own CPU code but about 2 to 3x slower than llama.cpp using Apple's
-Accelerate library. Reproduce with `tools/bench_vs_llamacpp.sh`.
+```
+$ ./build/engine generate models/smollm2-135m "Once upon a time, in a small village by the sea," 40
+Once upon a time, in a small village by the sea, lived a kind-hearted farmer named Mr. Thompson.
+He had a beautiful garden filled with colorful flowers and delicious fruits. One day, he decided
+to plant a new garden in his backyard.
+[13 prompt tokens, 40 generated in 0.2 s, 224.45 tokens/s]
+```
 
-## Setup (macOS)
+## Results
+
+SmolLM2-135M, float32, CPU only, Apple M4 Pro. 64-token prompt, then 64 generated tokens.
+Prefill = prompt processing, decode = generation, both in tokens per second.
+
+| | Threads | Prefill | Decode |
+|---|---|---|---|
+| **This engine** | 6 | 815 | **258** |
+| llama.cpp 1.2.0, same settings | 6 | 443 | 195 |
+| llama.cpp 1.2.0 with Apple Accelerate | 6 | 2,600 | 195 |
+| **This engine** | 1 | 176 | **124** |
+| llama.cpp 1.2.0, same settings | 1 | 81 | 72 |
+
+- Same model converted for llama.cpp; greedy output is byte-identical on all three test
+  prompts, so both engines compute the same function. At 8 threads: 989 / 239 here versus
+  452 / 169 for llama.cpp.
+- llama.cpp hands batched matrix multiplies to Apple's Accelerate library (the chip's matrix
+  coprocessor) once a batch reaches 32 tokens, which makes its prefill about 3x faster than
+  this engine's. "Same settings" rows run llama.cpp in 16-token batches, so they use its own
+  CPU kernels. Decode is one token at a time and never uses Accelerate.
+- Numbers vary by a few percent between runs; full tables, ranges and method in
+  [`docs/benchmarks.md`](docs/benchmarks.md). Reproduce with `tools/bench_vs_llamacpp.sh`.
+
+### How it got there
+
+Each step was measured with `engine bench` and checked against PyTorch before moving on.
+
+| Version | Time to first token | Decode |
+|---|---|---|
+| Recompute the whole sequence for every token | 2,570 ms | 0.23 tokens/s |
+| + KV cache | 2,570 ms | 19.6 tokens/s |
+| + thread pool (6 threads) | 511 ms | 66 tokens/s |
+| + ARM NEON SIMD dot product | 81 ms | 139 tokens/s |
+| + spin-wait pool with chunk claiming | **79 ms** | **253 tokens/s** |
+
+The last step is where decode stopped being limited by arithmetic: at 253 tokens/s the
+engine reads about 136 GB/s of weights, roughly half the chip's memory bandwidth. Details in
+[`docs/cpu-performance.md`](docs/cpu-performance.md).
+
+## How it works
+
+```
+text ──► tokenizer ──► token ids ──► forward pass (30 layers) ──► logits ──► sampler ──► next token
+          (BPE)                       │                                          │
+                                      └── KV cache: keys and values of ◄─────────┘
+                                          earlier tokens, reused each step
+```
+
+| Component | What it does | Design doc |
+|---|---|---|
+| Weight loader | Custom binary format, memory-mapped: the 538 MB model loads almost instantly, with no copying | [weight-format](docs/weight-format.md) |
+| Forward pass | Embedding, 30 x (RMSNorm, grouped-query attention with RoPE, SwiGLU MLP), output layer | [forward-pass](docs/forward-pass.md) |
+| Tokenizer | Byte-level BPE written by hand: special tokens, GPT-2 pre-tokenizer as a Unicode-aware scanner, rank-ordered merges | [tokenizer](docs/tokenizer.md) |
+| Sampling | Greedy, temperature, top-k, top-p; seeded, reproducible on any machine | [sampling](docs/sampling.md) |
+| KV cache | Stores each layer's keys and values; prefill once, then one token per step | [kv-cache](docs/kv-cache.md) |
+| Threads and SIMD | Persistent thread pool (spin-then-sleep, lock-free chunk claiming); NEON fused multiply-add | [cpu-performance](docs/cpu-performance.md) |
+
+All heavy math goes through one small interface (`src/ops.h`), so faster or GPU versions can
+replace it without touching the model code.
+
+## Correctness
+
+Every optimization is held to the same output, never "close enough":
+
+- **Against PyTorch:** `engine verify` compares every logit and every layer's hidden state
+  with Hugging Face Transformers. Largest logit difference on SmolLM2-135M: 5e-4 (tolerance
+  1e-2); all 32 greedy tokens match on every test prompt.
+- **Tokenizer:** exactly the same token ids as Hugging Face `tokenizers` on 464 test texts
+  (every pre-tokenizer rule, 400 random strings mixing scripts, emoji and special tokens,
+  real source files).
+- **Sampling:** the same surviving tokens and probabilities (within 2.3e-7) as Hugging
+  Face's samplers on 140 random cases.
+- **KV cache and threads:** cached output equals uncached; threaded output is bit-identical
+  to single-threaded; ThreadSanitizer reports no data races.
+- **66 GoogleTest tests.** Each feature was also checked by breaking it on purpose and
+  confirming a test fails ([`docs/testing.md`](docs/testing.md)).
+
+## Quick start
+
+Developed and tested on macOS (Apple silicon).
 
 ```sh
-# C++ toolchain
-xcode-select --install        # if not already installed
+# Toolchain and Python (Python is only used to export weights and reference outputs)
+xcode-select --install
 brew install cmake
-
-# Python is used only to export weights and reference outputs
-python3 -m venv .venv
-source .venv/bin/activate
+python3 -m venv .venv && source .venv/bin/activate
 pip install -r tools/requirements.txt
-```
 
-## Export a model
-
-```sh
+# Export SmolLM2-135M (downloads about 270 MB) into models/smollm2-135m/
 python tools/export_weights.py --model HuggingFaceTB/SmolLM2-135M --out models/smollm2-135m
-```
 
-This downloads the model (about 270 MB) and writes `model.bin`, `reference.bin`,
-`tokenizer.bin` and the original tokenizer files into `models/smollm2-135m/`.
+# Build and test
+cmake -S . -B build && cmake --build build
+ctest --test-dir build             # add -LE slow to skip the real-model test
 
-## Build and run
-
-```sh
-cmake -S . -B build
-cmake --build build
-./build/engine inspect models/smollm2-135m/model.bin
-./build/engine verify models/smollm2-135m/model.bin models/smollm2-135m/reference.bin
-./build/engine tokenize models/smollm2-135m/tokenizer.bin "Hello, world!"
+# Run
 ./build/engine generate models/smollm2-135m "The capital of France is" 20
-./build/engine generate models/smollm2-135m "Once upon a time" 40 --temp 0.8 --top-p 0.9
+./build/engine generate models/smollm2-135m "Once upon a time" 60 --temp 0.8 --top-p 0.9
+./build/engine tokenize models/smollm2-135m/tokenizer.bin "Hello, world!"
+./build/engine verify models/smollm2-135m/model.bin models/smollm2-135m/reference.bin
 ./build/engine bench models/smollm2-135m --prompt 64 --gen 64 --compare
 ```
 
-`verify` runs the forward pass on the exported test prompts and compares every logit with
-the reference. A tiny random model for fast tests lives in `tests/fixtures/tiny/`
-(regenerate with `python tools/make_test_fixture.py` from inside `tools/`).
+Threads default to the number of performance cores; override with `--threads N`.
 
-## Tests
+## Limitations
 
-```sh
-ctest --test-dir build             # all tests (the real-model one needs models/smollm2-135m)
-ctest --test-dir build -LE slow    # fast tests only
-```
+- Float32 weights only, CPU only. Tested on SmolLM2-135M; the engine reads all sizes from
+  the file, so other Llama-architecture models with a byte-level BPE tokenizer should work,
+  but have not been tested.
+- SIMD is ARM NEON; other CPUs use a scalar fallback.
+- One sequence at a time (no batching across requests).
 
-Unit tests for the math operations and the loader, plus end-to-end checks against PyTorch
-on the tiny fixture and on SmolLM2-135M. GoogleTest is downloaded automatically. See
-`docs/testing.md`.
+## Next
+
+- **Quantization** (int8 weights): decode is limited by memory bandwidth, so reading 4x fewer
+  bytes per token is the largest remaining speedup.
+- **CUDA** versions of the hot operations.
+- **HTTP server** with continuous batching.
 
 ## Layout
 
 | Path | What |
 |---|---|
-| `src/` | The engine |
-| `tools/export_weights.py` | Converts a Hugging Face model into the engine's file format |
-| `tools/export_tokenizer.py` | Converts `tokenizer.json` into `tokenizer.bin`, and writes tokenizer test cases |
-| `tools/bench_vs_llamacpp.sh` | Benchmarks this engine against llama.cpp under matching settings |
-| `tools/gen_unicode_tables.py` | Generates the Unicode letter/number tables in `src/unicode_tables.inc` |
-| `tests/` | GoogleTest unit and integration tests, and the tiny fixture |
-| `docs/weight-format.md` | Design doc for the file format |
-| `docs/forward-pass.md` | Design doc for the forward pass |
-| `docs/testing.md` | Design doc for the tests |
-| `docs/tokenizer.md` | Design doc for the tokenizer |
-| `docs/sampling.md` | Design doc for sampling |
-| `docs/kv-cache.md` | Design doc for the KV cache |
-| `docs/cpu-performance.md` | Design doc for threads and SIMD |
-| `docs/benchmarks.md` | Measured speed, by version |
+| `src/` | The engine: `weights`, `model`, `ops`, `thread_pool`, `tokenizer`, `unicode`, `sampler`, `verify`, `main` |
+| `tests/` | GoogleTest suites and fixtures (a tiny random model, the SmolLM2 tokenizer with test cases) |
+| `tools/export_weights.py` | Hugging Face model to `model.bin`, `reference.bin`, `tokenizer.bin` |
+| `tools/export_tokenizer.py` | `tokenizer.json` to `tokenizer.bin`, plus tokenizer test cases |
+| `tools/bench_vs_llamacpp.sh` | Benchmark against llama.cpp under matching settings |
+| `tools/make_test_fixture.py`, `tools/gen_unicode_tables.py` | Regenerate the tiny test model and the Unicode tables |
+| `docs/` | Design docs and benchmark results |
 | `docs/review/` | Study notes and self-check questions, one per concept |
-| `models/` | Exported models (not in git) |

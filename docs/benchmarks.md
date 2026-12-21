@@ -108,7 +108,8 @@ Thread sweep, two passes of `engine bench --runs 5` each (prefill / decode, toke
 | 12 | 953 / 143 | 945 / 151 |
 
 Decode went from 136 to 138 tokens/s (sleeping workers) to 250 to 258 at 6 threads, and is
-now 1.3 to 1.4x llama.cpp's float32 CPU decode at every thread count tested. Prefill at 8
+now faster than llama.cpp's float32 CPU decode at every thread count tested: 1.7x at 1
+thread, 1.3x at 6, 1.4x at 8. Prefill at 8
 threads went from 853 to about 990. Above 8 threads (the efficiency cores) decode slows
 down again; prefill does not, because chunk claiming lets the faster cores take more work.
 

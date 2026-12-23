@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "chat.h"
 #include "model.h"
 #include "sampler.h"
 #include "tokenizer.h"
@@ -20,7 +21,8 @@
 namespace engine {
 
 struct GenerateRequest {
-    std::string prompt;                 // used when prompt_ids is empty
+    std::string prompt;                 // used when prompt_ids and messages are empty
+    std::vector<ChatMessage> messages;  // a conversation, laid out with format_chat (src/chat.h)
     std::vector<int32_t> prompt_ids;    // already-tokenized prompt (takes precedence)
     size_t max_tokens = 32;
     SamplerConfig sampling;             // temperature 0 (the default) = greedy

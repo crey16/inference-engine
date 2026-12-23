@@ -38,7 +38,9 @@ Engine::Engine(const std::string& model_path, const std::string& tokenizer_path)
 GenerateResult Engine::generate(const GenerateRequest& req) const {
     using Clock = std::chrono::steady_clock;
     GenerateResult result;
-    result.prompt_ids = req.prompt_ids.empty() ? tokenizer_.encode(req.prompt) : req.prompt_ids;
+    if (!req.prompt_ids.empty()) result.prompt_ids = req.prompt_ids;
+    else if (!req.messages.empty()) result.prompt_ids = tokenizer_.encode(format_chat(req.messages));
+    else result.prompt_ids = tokenizer_.encode(req.prompt);
     if (result.prompt_ids.empty()) throw std::runtime_error("the prompt is empty");
     for (const std::string& s : req.stop)
         if (s.empty()) throw std::runtime_error("stop strings must not be empty");

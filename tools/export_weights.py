@@ -247,11 +247,19 @@ def main() -> None:
     export_model(model, args.out)
     export_reference(model, [tokenizer(p)["input_ids"] for p in PROMPTS], args.out)
     tokenizer.save_pretrained(args.out / "tokenizer")
+    # Keep the model's ORIGINAL tokenizer.json. transformers 5 re-creates
+    # SmolLM2's tokenizer as a plain GPT-2 tokenizer and drops its "Digits"
+    # pre-tokenizer step when saving, which changes the ids of text with
+    # numbers (found 2026-12-23).
+    import shutil
+    from huggingface_hub import hf_hub_download
+    shutil.copy(hf_hub_download(args.model, "tokenizer.json"), args.out / "tokenizer" / "tokenizer.json")
 
     import export_tokenizer
     tok_json = args.out / "tokenizer" / "tokenizer.json"
-    export_tokenizer.write_bin(args.out / "tokenizer.bin",
-                               *export_tokenizer.convert(export_tokenizer.load(tok_json)))
+    t = export_tokenizer.load(tok_json)
+    export_tokenizer.write_bin(args.out / "tokenizer.bin", *export_tokenizer.convert(t),
+                               export_tokenizer.split_digits(t))
 
     for i, prompt in enumerate(PROMPTS):
         print(f"prompt{i}: {prompt!r} -> {tokenizer(prompt)['input_ids']}")

@@ -23,6 +23,7 @@ from pathlib import Path
 
 MAGIC = b"ITOK"
 VERSION = 1
+FLAG_SPLIT_DIGITS = 1
 
 
 def bytes_to_unicode() -> dict:
@@ -49,10 +50,7 @@ def load(tokenizer_json: Path):
     model = t["model"]
     if model["type"] != "BPE":
         raise SystemExit(f"unsupported tokenizer model {model['type']!r}")
-    pre = t["pre_tokenizer"]
-    if not (pre and pre["type"] == "ByteLevel" and pre.get("use_regex", True)
-            and not pre.get("add_prefix_space")):
-        raise SystemExit(f"unsupported pre-tokenizer {pre!r}")
+    split_digits(t)  # raises if the pre-tokenizer is not supported
     if t.get("normalizer"):
         raise SystemExit("tokenizers with a normalizer are not supported")
     if model.get("byte_fallback") or model.get("ignore_merges") or model.get("unk_token"):
@@ -61,6 +59,26 @@ def load(tokenizer_json: Path):
         if a["lstrip"] or a["rstrip"] or a["single_word"] or a["normalized"]:
             raise SystemExit(f"unsupported added-token options: {a}")
     return t
+
+
+def split_digits(t) -> bool:
+    """True if the pre-tokenizer isolates every digit before the GPT-2 split.
+
+    Supported: ByteLevel alone (SmolLM2 base), or Sequence[Digits(individual),
+    ByteLevel] (SmolLM2-Instruct)."""
+    pre = t["pre_tokenizer"]
+    parts = pre["pretokenizers"] if pre and pre["type"] == "Sequence" else [pre]
+    digits = False
+    if len(parts) == 2 and parts[0] and parts[0]["type"] == "Digits":
+        if not parts[0].get("individual_digits"):
+            raise SystemExit("Digits pre-tokenizer without individual_digits is not supported")
+        digits = True
+        parts = parts[1:]
+    byte_level = parts[0] if len(parts) == 1 else None
+    if not (byte_level and byte_level["type"] == "ByteLevel"
+            and byte_level.get("use_regex", True) and not byte_level.get("add_prefix_space")):
+        raise SystemExit(f"unsupported pre-tokenizer {pre!r}")
+    return digits
 
 
 def convert(t) -> tuple:
@@ -94,8 +112,13 @@ def convert(t) -> tuple:
     return tokens, merges, sorted(special)
 
 
-def write_bin(path: Path, tokens, merges, special) -> None:
-    out = bytearray(MAGIC + struct.pack("<I", VERSION))
+def write_bin(path: Path, tokens, merges, special, split_digits: bool = False) -> None:
+    # Version 1 has no flags. Version 2 adds a flags word (bit 0: split digits);
+    # it is only written when a flag is set, so version 1 files stay unchanged.
+    if split_digits:
+        out = bytearray(MAGIC + struct.pack("<II", 2, FLAG_SPLIT_DIGITS))
+    else:
+        out = bytearray(MAGIC + struct.pack("<I", VERSION))
     out += struct.pack("<I", len(tokens))
     for tok in tokens:
         out += struct.pack("<I", len(tok)) + tok
@@ -133,16 +156,27 @@ ALPHABET = (list("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789
                                                 "<|endoftext|>", "<|im_start|>"])
 
 
+# Numbers of all kinds next to spaces and newlines: the inputs where splitting
+# digits first changes the result (SmolLM2-Instruct).
+DIGIT_ALPHABET = list("0123456789") * 3 + list("  \n\t.,-$%abxyz") + [
+    "²", "½", "٣", "١", "௧", "Ⅻ", "１", "\u00a0", "  ", " \n"]
+
+
+def digit_cases(n: int, seed: int = 1) -> list:
+    rng = random.Random(seed)
+    return ["".join(rng.choice(DIGIT_ALPHABET) for _ in range(rng.randint(1, 30))) for _ in range(n)]
+
+
 def random_cases(n: int, seed: int = 0) -> list:
     rng = random.Random(seed)
     return ["".join(rng.choice(ALPHABET) for _ in range(rng.randint(1, 60))) for _ in range(n)]
 
 
-def write_cases(path: Path, tokenizer_json: Path, extra_texts: list) -> int:
+def write_cases(path: Path, tokenizer_json: Path, extra_texts: list, n_digit: int = 0) -> int:
     from tokenizers import Tokenizer
 
     tok = Tokenizer.from_file(str(tokenizer_json))
-    texts = HAND_CASES + extra_texts + random_cases(400)
+    texts = HAND_CASES + extra_texts + random_cases(400) + digit_cases(n_digit)
     with path.open("w", encoding="ascii") as f:
         f.write("# text (UTF-8, hex)\ttoken ids from Hugging Face tokenizers\n")
         for text in texts:
@@ -157,19 +191,23 @@ def main() -> None:
                     help="directory containing tokenizer.json")
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--cases", type=Path, help="also write test cases here")
+    ap.add_argument("--digit-cases", type=int, default=0,
+                    help="add this many random number-heavy cases")
     args = ap.parse_args()
 
     tj = args.tokenizer / "tokenizer.json"
-    tokens, merges, special = convert(load(tj))
-    write_bin(args.out, tokens, merges, special)
-    print(f"{args.out}: {len(tokens)} tokens, {len(merges)} merges, {len(special)} special")
+    t = load(tj)
+    tokens, merges, special = convert(t)
+    write_bin(args.out, tokens, merges, special, split_digits(t))
+    print(f"{args.out}: {len(tokens)} tokens, {len(merges)} merges, {len(special)} special, "
+          f"split digits: {split_digits(t)}")
 
     if args.cases:
         # Real-world text too: this repo's own docs and source.
         root = Path(__file__).resolve().parent.parent
         extra = [p.read_text(encoding="utf-8") for p in
                  [root / "README.md", root / "docs/forward-pass.md", root / "src/ops.cpp"]]
-        n = write_cases(args.cases, tj, extra)
+        n = write_cases(args.cases, tj, extra, args.digit_cases)
         print(f"{args.cases}: {n} cases")
 
 

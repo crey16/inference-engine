@@ -14,6 +14,10 @@ tokenizer is about 300 lines, and every rule in it can be tested for an exact ma
 It is a byte-level BPE tokenizer, the GPT-2 kind: 49,152 tokens, 48,900 merge rules,
 17 special tokens. Encoding has three stages:
 
+0. (Listed here, applied inside stage 2.) **Digits.** SmolLM2's `tokenizer.json` runs a
+   "Digits" pre-tokenizer before the GPT-2 pattern: every number character (Unicode
+   category N: 0-9, but also ², ½, Arabic digits) becomes its own piece, and the pattern then
+   runs separately on the text between them. See "The digit step" below.
 1. **Special tokens.** Find `<|im_start|>`, `<|endoftext|>` and the others in the raw
    text (leftmost, longest first). Each becomes its id directly; only the text between them
    goes through stages 2 and 3.
@@ -26,8 +30,26 @@ It is a byte-level BPE tokenizer, the GPT-2 kind: 49,152 tokens, 48,900 merge ru
 
 Decoding concatenates each token's bytes.
 
-SmolLM2 adds no start-of-text token, and it has no merges between digits, so numbers are
-always split into single digits.
+SmolLM2 adds no start-of-text token. Numbers are always split into single digits.
+
+## The digit step (added 2026-12-23)
+Splitting digits out first changes more than numbers. In `" \n2"` the GPT-2 pattern alone
+gives `" "`, `"\n"`, `"2"`; with the digit step the stretch `" \n"` ends at the digit, so the
+whitespace rule keeps it together (one token) and the result is `" \n"`, `"2"`. Similarly
+`" ½"` becomes `" "` + `"½"` instead of `" ½"`.
+
+`tokenizer.bin` records the step as a flag (file version 2; version 1 files have no flags).
+The C++ code is `pre_tokenize(text, split_digits)` in `src/tokenizer.cpp`.
+
+**How it was found, and what it fixed.** The original export saved the tokenizer through
+`transformers` (5.27.1), which re-creates SmolLM2's tokenizer as a plain GPT-2 tokenizer and
+**silently drops the digit step**. The C++ tokenizer was therefore first verified against
+that altered copy, and the two agree on most text (458 of the 464 original test texts) but
+not around numbers and characters like ½. It came to light when the chat-format test
+(ids from `transformers`) disagreed with the tokenizer test (ids from the `tokenizers`
+library) on one conversation. The exporter now copies the model's original
+`tokenizer.json`, and the test cases come from the `tokenizers` library reading that file.
+SmolLM2-135M and SmolLM2-1.7B-Instruct have byte-identical `tokenizer.json` files.
 
 ## Design choices
 1. **Own file format (`tokenizer.bin`), written by `tools/export_tokenizer.py`.** Same
@@ -66,9 +88,11 @@ A token can end in the middle of a multi-byte character (an emoji is often two t
 (`complete_utf8_prefix` in `src/unicode.h`) before printing.
 
 ## Verified by
-`tests/tokenizer_test.cpp` compares against Hugging Face on 464 texts: hand-picked cases
-for every rule, 400 random strings mixing scripts, emoji, whitespace and special tokens,
-and three real files from this repo. All match exactly. Deliberately breaking any rule
+`tests/tokenizer_test.cpp` compares against Hugging Face `tokenizers` running SmolLM2's
+original `tokenizer.json`, on 1,064 texts: hand-picked cases for every rule, 400 random
+strings mixing scripts, emoji, whitespace and special tokens, 600 number-heavy random
+strings, and three real files from this repo. All match exactly. Breaking the digit step makes
+4 tests fail. Deliberately breaking any rule
 (the whitespace hold-back, merge order, a contraction, the leading space, special tokens)
 makes these tests fail. Regenerate the cases with `tools/export_tokenizer.py --cases`.
 

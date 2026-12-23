@@ -38,9 +38,9 @@ std::string from_hex(const std::string& hex) {
 
 // cases.tsv: "<text as hex>\t<space-separated ids>", written by
 // tools/export_tokenizer.py from Hugging Face's tokenizer.
-std::vector<Case> load_cases() {
-    std::ifstream f(test::kTokenizerCases);
-    if (!f) throw std::runtime_error("cannot open " + test::kTokenizerCases);
+std::vector<Case> load_cases(const std::string& path = test::kTokenizerCases) {
+    std::ifstream f(path);
+    if (!f) throw std::runtime_error("cannot open " + path);
     std::vector<Case> cases;
     std::string line;
     while (std::getline(f, line)) {
@@ -64,10 +64,10 @@ TEST_F(SmolTokenizer, LoadsWholeVocabulary) {
 // it is either right or wrong. So this test demands identical ids, on texts
 // chosen to hit every rule (contractions, digits, whitespace runs, emoji,
 // non-Latin scripts, special tokens, bytes with no token) plus 400 random
-// strings and real files.
+// strings, 600 number-heavy random strings and real files.
 TEST_F(SmolTokenizer, MatchesHuggingFaceOnAllCases) {
     const std::vector<Case> cases = load_cases();
-    ASSERT_GT(cases.size(), 400u);
+    ASSERT_GT(cases.size(), 1000u);
     size_t failures = 0;
     for (const Case& c : cases) {
         const Ids ours = tok_->encode(c.text);
@@ -78,6 +78,21 @@ TEST_F(SmolTokenizer, MatchesHuggingFaceOnAllCases) {
         }
     }
     EXPECT_EQ(failures, 0u) << "of " << cases.size() << " cases";
+}
+
+// SmolLM2's tokenizer.json isolates every number character before the GPT-2
+// rule (its "Digits" step). The file records that, and it changes real ids.
+TEST_F(SmolTokenizer, SplitsDigits) {
+    EXPECT_TRUE(tok_->splits_digits());
+    EXPECT_EQ(tok_->encode(" \n2").size(), 2u);  // " \n" stays one token before a digit
+}
+
+TEST(PreTokenize, DigitSplitChangesWhitespaceBeforeNumbers) {
+    EXPECT_EQ(pre_tokenize(" \n2"), (std::vector<std::string>{" ", "\n", "2"}));
+    EXPECT_EQ(pre_tokenize(" \n2", true), (std::vector<std::string>{" \n", "2"}));
+    EXPECT_EQ(pre_tokenize("x 123", true), (std::vector<std::string>{"x", " ", "1", "2", "3"}));
+    EXPECT_EQ(pre_tokenize("a\xC2\xBD" "b", true),  // "½" is a number character too
+              (std::vector<std::string>{"a", "\xC2\xBD", "b"}));
 }
 
 TEST_F(SmolTokenizer, KnownPrompt) {

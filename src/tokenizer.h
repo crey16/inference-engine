@@ -25,6 +25,7 @@ public:
 
     const std::string& token_bytes(int32_t id) const;  // throws if out of range
     size_t vocab_size() const { return tokens_.size(); }
+    bool splits_digits() const { return split_digits_; }
 
 private:
     void encode_word(const std::string& word, std::vector<int32_t>& out) const;
@@ -39,11 +40,14 @@ private:
     std::array<int32_t, 256> byte_token_{};     // byte -> its single-byte token, or -1
     std::unordered_map<uint64_t, Merge> merges_;  // (left id, right id) packed into 64 bits
     std::vector<int32_t> special_;              // ids of special tokens, longest text first
+    bool split_digits_ = false;                 // isolate every digit first (SmolLM2-Instruct)
 };
 
 // Splits text into the pieces BPE runs on, using GPT-2's rule:
 //   's|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+
+// With split_digits, every number character (Unicode category N) is first cut
+// out as its own piece and the rule runs on the text between them.
 // Exposed for testing.
-std::vector<std::string> pre_tokenize(const std::string& text);
+std::vector<std::string> pre_tokenize(const std::string& text, bool split_digits = false);
 
 }  // namespace engine

@@ -70,7 +70,13 @@ Tokenizer::Tokenizer(const std::string& path) {
 
     Reader r(bytes);
     if (r.str(4) != "ITOK") throw std::runtime_error(path + " is not a tokenizer file");
-    if (r.u32() != 1) throw std::runtime_error("unsupported tokenizer file version");
+    const uint32_t version = r.u32();
+    if (version != 1 && version != 2) throw std::runtime_error("unsupported tokenizer file version");
+    if (version == 2) {  // version 2 adds a flags word
+        const uint32_t flags = r.u32();
+        if (flags & ~1u) throw std::runtime_error("tokenizer file has unknown flags");
+        split_digits_ = (flags & 1u) != 0;
+    }
 
     const uint32_t n_tokens = r.u32();
     tokens_.reserve(n_tokens);
@@ -108,6 +114,8 @@ Tokenizer::Tokenizer(const std::string& path) {
     }
 }
 
+namespace {
+
 // REVIEW(pre-tokenize): BPE never merges across these pieces, so this rule
 // decides where token boundaries CAN fall. The regex's alternatives are tried
 // in order at each position and the first that matches wins; this scanner
@@ -121,7 +129,7 @@ Tokenizer::Tokenizer(const std::string& path) {
 //   6. any remaining whitespace
 // Rule 5 is why "a   b" splits as "a", "  ", " b": the word keeps its usual
 // leading-space token instead of becoming a different, rarer token.
-std::vector<std::string> pre_tokenize(const std::string& text) {
+std::vector<std::string> gpt2_split(const std::string& text) {
     std::vector<uint32_t> cps;     // code points
     std::vector<size_t> offsets;   // byte offset of each code point, plus the end
     for (size_t pos = 0; pos < text.size();) {
@@ -179,6 +187,33 @@ std::vector<std::string> pre_tokenize(const std::string& text) {
     return pieces;
 }
 
+}  // namespace
+
+// REVIEW(split-digits): SmolLM2-Instruct's tokenizer runs a "Digits" step
+// before the GPT-2 rule: every number character becomes its own piece, and
+// the GPT-2 rule then runs separately on each stretch of text between them.
+// This changes more than numbers: in " \n2" the stretch " \n" now ends at the
+// digit, so rule 5 keeps the space and newline together (one token "ĠĊ")
+// instead of splitting them. The base model's tokenizer has no such step.
+std::vector<std::string> pre_tokenize(const std::string& text, bool split_digits) {
+    if (!split_digits) return gpt2_split(text);
+    std::vector<std::string> out;
+    size_t stretch = 0;  // start of the current non-digit stretch
+    for (size_t pos = 0; pos < text.size();) {
+        const DecodedChar c = decode_utf8(text, pos);
+        if (is_number(c.code_point)) {
+            for (std::string& piece : gpt2_split(text.substr(stretch, pos - stretch)))
+                out.push_back(std::move(piece));
+            out.push_back(text.substr(pos, c.length));
+            stretch = pos + c.length;
+        }
+        pos += c.length;
+    }
+    for (std::string& piece : gpt2_split(text.substr(stretch))) out.push_back(std::move(piece));
+    return out;
+}
+
+
 // REVIEW(bpe): Byte-pair encoding. Start with one token per byte, then
 // repeatedly find the adjacent pair whose merge rule has the LOWEST rank
 // (rules learned earlier in training come first) and replace it with the
@@ -211,7 +246,7 @@ void Tokenizer::encode_word(const std::string& word, std::vector<int32_t>& out) 
 }
 
 void Tokenizer::encode_ordinary(const std::string& text, std::vector<int32_t>& out) const {
-    for (const std::string& piece : pre_tokenize(text)) encode_word(piece, out);
+    for (const std::string& piece : pre_tokenize(text, split_digits_)) encode_word(piece, out);
 }
 
 // REVIEW(special-tokens): Special tokens such as <|im_start|> are found in the

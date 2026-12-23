@@ -72,6 +72,7 @@ text ──► tokenizer ──► token ids ──► forward pass (30 layers) 
 | Sampling | Greedy, temperature, top-k, top-p; seeded, reproducible on any machine | [sampling](docs/sampling.md) |
 | KV cache | Stores each layer's keys and values; prefill once, then one token per step | [kv-cache](docs/kv-cache.md) |
 | Threads and SIMD | Persistent thread pool (spin-then-sleep, lock-free chunk claiming); NEON fused multiply-add | [cpu-performance](docs/cpu-performance.md) |
+| Library API | `Engine` + `GenerateRequest`: streaming callback, stop strings that may span tokens, per-request KV cache; the CLI is a thin layer over it | [library-api](docs/library-api.md) |
 
 All heavy math goes through one small interface (`src/ops.h`), so faster or GPU versions can
 replace it without touching the model code.
@@ -90,7 +91,7 @@ Every optimization is held to the same output, never "close enough":
   Face's samplers on 140 random cases.
 - **KV cache and threads:** cached output equals uncached; threaded output is bit-identical
   to single-threaded; ThreadSanitizer reports no data races.
-- **66 GoogleTest tests.** Each feature was also checked by breaking it on purpose and
+- **78 GoogleTest tests.** Each feature was also checked by breaking it on purpose and
   confirming a test fails ([`docs/testing.md`](docs/testing.md)).
 
 ## Quick start
@@ -114,6 +115,7 @@ ctest --test-dir build             # add -LE slow to skip the real-model test
 # Run
 ./build/engine generate models/smollm2-135m "The capital of France is" 20
 ./build/engine generate models/smollm2-135m "Once upon a time" 60 --temp 0.8 --top-p 0.9
+./build/engine generate models/smollm2-135m "The capital of France is" 60 --stop '\n\n'
 ./build/engine tokenize models/smollm2-135m/tokenizer.bin "Hello, world!"
 ./build/engine verify models/smollm2-135m/model.bin models/smollm2-135m/reference.bin
 ./build/engine bench models/smollm2-135m --prompt 64 --gen 64 --compare
@@ -127,20 +129,21 @@ Threads default to the number of performance cores; override with `--threads N`.
   the file, so other Llama-architecture models with a byte-level BPE tokenizer should work,
   but have not been tested.
 - SIMD is ARM NEON; other CPUs use a scalar fallback.
-- One sequence at a time (no batching across requests).
+- One sequence at a time: requests from several threads are queued, not batched.
 
 ## Next
 
-- **Quantization** (int8 weights): decode is limited by memory bandwidth, so reading 4x fewer
-  bytes per token is the largest remaining speedup.
-- **CUDA** versions of the hot operations.
-- **HTTP server** with continuous batching.
+- **Constrained output:** restrict generation to a list of allowed answers (a token trie
+  that masks the logits), checked against Hugging Face's `prefix_allowed_tokens_fn`.
+- **SmolLM2-1.7B-Instruct** with its chat format, verified against PyTorch.
+- **CUDA** versions of the hot operations (float16 weights), verified against the CPU.
+- Later: batching, an HTTP server with continuous batching, int8 quantization.
 
 ## Layout
 
 | Path | What |
 |---|---|
-| `src/` | The engine: `weights`, `model`, `ops`, `thread_pool`, `tokenizer`, `unicode`, `sampler`, `verify`, `main` |
+| `src/` | The engine: `engine` (public API), `weights`, `model`, `ops`, `thread_pool`, `tokenizer`, `unicode`, `sampler`, `verify`, `main` |
 | `tests/` | GoogleTest suites and fixtures (a tiny random model, the SmolLM2 tokenizer with test cases) |
 | `tools/export_weights.py` | Hugging Face model to `model.bin`, `reference.bin`, `tokenizer.bin` |
 | `tools/export_tokenizer.py` | `tokenizer.json` to `tokenizer.bin`, plus tokenizer test cases |

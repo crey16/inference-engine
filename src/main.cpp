@@ -3,7 +3,7 @@
 //   engine verify <model.bin> <reference.bin>  compare our output with the reference
 //   engine tokenize <tokenizer.bin> <text>     show the token ids and pieces of a text
 //   engine generate <model dir> <prompt> [n] [--temp T] [--top-k K] [--top-p P] [--seed S]
-//                                              [--threads N]
+//                                              [--stop STR]... [--threads N]
 //                                              continue a prompt with n tokens (default 32);
 //                                              greedy unless --temp is above 0
 //   engine bench <model dir> [--prompt N] [--gen N] [--runs R] [--compare] [--threads N]
@@ -23,6 +23,7 @@
 #include <sys/sysctl.h>
 #endif
 
+#include "engine.h"
 #include "model.h"
 #include "ops.h"
 #include "tokenizer.h"
@@ -139,48 +140,53 @@ static int tokenize_cmd(const std::string& tokenizer_path, const std::string& te
     return 0;
 }
 
-static int generate_cmd(const std::string& dir, const std::string& prompt, size_t n_new,
-                        const engine::SamplerConfig& sampling) {
-    engine::Sampler sampler(sampling);  // checks the settings before any work
-    WeightFile weights(dir + "/model.bin");
-    engine::Model model(weights);
-    engine::Tokenizer tok(dir + "/tokenizer.bin");
-    const int32_t eos = static_cast<int32_t>(model.config().eos_token_id);
+static int generate_cmd(const std::string& dir, engine::GenerateRequest req) {
+    engine::Sampler check(req.sampling);  // rejects bad settings before the model loads
+    const engine::Engine eng(dir);
 
-    const std::vector<int32_t> ids = tok.encode(prompt);
-    std::printf("%s", prompt.c_str());
+    std::printf("%s", req.prompt.c_str());
     std::fflush(stdout);
-
-    // A token can end partway through a multi-byte character, so hold bytes
-    // back until the character is complete.
-    std::string pending;
-    size_t produced = 0;
-    const auto start = std::chrono::steady_clock::now();
-    model.generate(ids, n_new, sampler, [&](int32_t id) {
-        ++produced;
-        if (id == eos) return false;
-        pending += tok.token_bytes(id);
-        const size_t ready = engine::complete_utf8_prefix(pending);
-        std::fwrite(pending.data(), 1, ready, stdout);
+    req.on_text = [](const std::string& piece) {
+        std::fwrite(piece.data(), 1, piece.size(), stdout);
         std::fflush(stdout);
-        pending.erase(0, ready);
         return true;
-    });
-    std::fwrite(pending.data(), 1, pending.size(), stdout);
-    const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
-    std::fprintf(stderr, "\n[%zu prompt tokens, %zu generated in %.1f s, %.2f tokens/s]\n",
-                 ids.size(), produced, elapsed.count(), produced / elapsed.count());
-    if (sampling.temperature > 0.0f)
-        std::fprintf(stderr, "[temp %g, top-k %zu, top-p %g, seed %llu]\n", sampling.temperature,
-                     sampling.top_k, sampling.top_p,
-                     static_cast<unsigned long long>(sampling.seed));
+    };
+    const engine::GenerateResult r = eng.generate(req);
+
+    const double total = r.prefill_seconds + r.decode_seconds;
+    std::fprintf(stderr,
+                 "\n[%zu prompt tokens, %zu generated in %.1f s, %.2f tokens/s; "
+                 "first token after %.0f ms; stopped: %s]\n",
+                 r.prompt_ids.size(), r.ids.size(), total,
+                 total > 0 ? r.ids.size() / total : 0.0, r.prefill_seconds * 1e3,
+                 engine::to_string(r.finish));
+    if (req.sampling.temperature > 0.0f)
+        std::fprintf(stderr, "[temp %g, top-k %zu, top-p %g, seed %llu]\n", req.sampling.temperature,
+                     req.sampling.top_k, req.sampling.top_p,
+                     static_cast<unsigned long long>(req.sampling.seed));
     return 0;
 }
 
+// Turns a backslash followed by n or t, as typed on the command line, into a
+// real newline or tab, so --stop '\n\n' works from a shell.
+static std::string unescape(const std::string& s) {
+    std::string out;
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '\\' && i + 1 < s.size() && (s[i + 1] == 'n' || s[i + 1] == 't')) {
+            out += s[i + 1] == 'n' ? '\n' : '\t';
+            ++i;
+        } else {
+            out += s[i];
+        }
+    }
+    return out;
+}
+
 // Parses: <model dir> <prompt> [n] [--temp T] [--top-k K] [--top-p P] [--seed S]
+//         [--stop STR]... [--threads N]
 static int generate_main(int argc, char** argv) {
     std::vector<std::string> positional;
-    engine::SamplerConfig sampling;
+    engine::GenerateRequest req;
     bool seed_given = false;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
@@ -188,10 +194,11 @@ static int generate_main(int argc, char** argv) {
             if (i + 1 >= argc) throw std::runtime_error(a + " needs a value");
             return argv[++i];
         };
-        if (a == "--temp") sampling.temperature = std::stof(value());
-        else if (a == "--top-k") sampling.top_k = std::stoul(value());
-        else if (a == "--top-p") sampling.top_p = std::stof(value());
-        else if (a == "--seed") { sampling.seed = std::stoull(value()); seed_given = true; }
+        if (a == "--temp") req.sampling.temperature = std::stof(value());
+        else if (a == "--top-k") req.sampling.top_k = std::stoul(value());
+        else if (a == "--top-p") req.sampling.top_p = std::stof(value());
+        else if (a == "--seed") { req.sampling.seed = std::stoull(value()); seed_given = true; }
+        else if (a == "--stop") req.stop.push_back(unescape(value()));
         else if (a == "--threads") engine::set_num_threads(std::stoul(value()));
         else if (a.rfind("--", 0) == 0) throw std::runtime_error("unknown option " + a);
         else positional.push_back(a);
@@ -199,9 +206,10 @@ static int generate_main(int argc, char** argv) {
     if (positional.size() < 2 || positional.size() > 3)
         throw std::runtime_error("usage: engine generate <model dir> <prompt> [n_tokens] [options]");
     // No seed given: pick one, and print it so an interesting run can be repeated.
-    if (!seed_given) sampling.seed = std::random_device{}();
-    const size_t n = positional.size() == 3 ? std::stoul(positional[2]) : 32;
-    return generate_cmd(positional[0], positional[1], n, sampling);
+    if (!seed_given) req.sampling.seed = std::random_device{}();
+    req.prompt = positional[1];
+    req.max_tokens = positional.size() == 3 ? std::stoul(positional[2]) : 32;
+    return generate_cmd(positional[0], std::move(req));
 }
 
 // REVIEW(benchmarking): Rules followed here: (1) one untimed warm-up run,
@@ -315,7 +323,8 @@ int main(int argc, char** argv) {
                  "       engine verify <model.bin> <reference.bin>\n"
                  "       engine tokenize <tokenizer.bin> <text>\n"
                  "       engine generate <model dir> <prompt> [n_tokens]\n"
-                 "                       [--temp T] [--top-k K] [--top-p P] [--seed S] [--threads N]\n"
+                 "                       [--temp T] [--top-k K] [--top-p P] [--seed S] [--stop STR]...\n"
+                 "                       [--threads N]\n"
                  "       engine bench <model dir> [--prompt N] [--gen N] [--runs R] [--compare]\n"
                  "                    [--threads N]\n"
                  "  Threads default to the number of performance cores.\n");

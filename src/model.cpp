@@ -94,9 +94,9 @@ Model::Model(const WeightFile& file) : config_(file.config()) {
 //   4. Output the weighted average of the values.
 // This is done n_heads times in parallel on separate slices of the vector, so
 // different heads can look for different things.
-Matrix Model::attention(const Matrix& x, const Layer& layer, Matrix& k_cache, Matrix& v_cache,
-                        size_t start_pos) const {
-    const size_t T = x.rows;  // new tokens, at positions start_pos .. start_pos + T - 1
+Matrix Model::attention(const Matrix& x, const Layer& layer, size_t li,
+                        const std::vector<BatchItem>& items, const std::vector<size_t>& offsets,
+                        const std::vector<size_t>& starts) const {
     const size_t n_heads = config_.n_heads;
     const size_t hd = head_dim_;
 
@@ -106,15 +106,22 @@ Matrix Model::attention(const Matrix& x, const Layer& layer, Matrix& k_cache, Ma
 
     // Position information enters here and only here. Positions are absolute,
     // so a token gets the same rotation whether it arrives alone or in a batch.
-    for (size_t t = 0; t < T; ++t) {
-        const size_t pos = start_pos + t;
-        for (size_t h = 0; h < n_heads; ++h)
-            apply_rope(q.row(t) + h * hd, hd, pos, inv_freq_.data());
-        for (size_t h = 0; h < config_.n_kv_heads; ++h)
-            apply_rope(k.row(t) + h * hd, hd, pos, inv_freq_.data());
-        // Append this token's key and value to the cache.
-        std::copy(k.row(t), k.row(t) + kv_dim_, k_cache.row(pos));
-        std::copy(v.row(t), v.row(t) + kv_dim_, v_cache.row(pos));
+    size_t longest = 0;  // longest context of any item, for the scores buffer
+    for (size_t b = 0; b < items.size(); ++b) {
+        Matrix& k_cache = items[b].cache->k_[li];
+        Matrix& v_cache = items[b].cache->v_[li];
+        for (size_t t = 0; t < items[b].n_ids; ++t) {
+            const size_t row = offsets[b] + t;
+            const size_t pos = starts[b] + t;
+            for (size_t h = 0; h < n_heads; ++h)
+                apply_rope(q.row(row) + h * hd, hd, pos, inv_freq_.data());
+            for (size_t h = 0; h < config_.n_kv_heads; ++h)
+                apply_rope(k.row(row) + h * hd, hd, pos, inv_freq_.data());
+            // Append this token's key and value to its sequence's cache.
+            std::copy(k.row(row), k.row(row) + kv_dim_, k_cache.row(pos));
+            std::copy(v.row(row), v.row(row) + kv_dim_, v_cache.row(pos));
+        }
+        longest = std::max(longest, starts[b] + items[b].n_ids);
     }
 
     // REVIEW(gqa): "Grouped-query attention". There are fewer key/value heads
@@ -124,18 +131,22 @@ Matrix Model::attention(const Matrix& x, const Layer& layer, Matrix& k_cache, Ma
     const size_t group = n_heads / config_.n_kv_heads;
     const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
 
-    // REVIEW(parallel-heads): Heads are independent and each writes its own
-    // slice of `out`, so they are split across threads. Every value is still
-    // computed by one thread in the same order: results do not depend on the
-    // thread count. Each chunk of heads has its own scores buffer.
-    Matrix out(T, config_.hidden_size);
-    parallel_for(n_heads, [&](size_t h_begin, size_t h_end) {
-        std::vector<float> scores(start_pos + T);
-        for (size_t h = h_begin; h < h_end; ++h) {
+    // REVIEW(parallel-heads): (item, head) pairs are independent and each
+    // writes its own slice of `out`, so they are split across threads. Every
+    // value is still computed by one thread in the same order: results do not
+    // depend on the thread count or the batch. Each chunk has its own scores.
+    Matrix out(x.rows, config_.hidden_size);
+    parallel_for(items.size() * n_heads, [&](size_t task_begin, size_t task_end) {
+        std::vector<float> scores(longest);
+        for (size_t task = task_begin; task < task_end; ++task) {
+            const size_t b = task / n_heads;
+            const size_t h = task % n_heads;
             const size_t kv_h = h / group;
-            for (size_t t = 0; t < T; ++t) {
-                const size_t pos = start_pos + t;
-                const float* q_vec = q.row(t) + h * hd;
+            const Matrix& k_cache = items[b].cache->k_[li];
+            const Matrix& v_cache = items[b].cache->v_[li];
+            for (size_t t = 0; t < items[b].n_ids; ++t) {
+                const size_t pos = starts[b] + t;
+                const float* q_vec = q.row(offsets[b] + t) + h * hd;
 
                 // REVIEW(causal-mask): s only runs up to pos. A token may look at
                 // itself and at earlier tokens, never at later ones. That is what
@@ -146,7 +157,7 @@ Matrix Model::attention(const Matrix& x, const Layer& layer, Matrix& k_cache, Ma
                     scores[s] = dot(q_vec, k_cache.row(s) + kv_h * hd, hd) * scale;
                 softmax(scores.data(), pos + 1);
 
-                float* out_vec = out.row(t) + h * hd;
+                float* out_vec = out.row(offsets[b] + t) + h * hd;
                 for (size_t s = 0; s <= pos; ++s) {
                     const float* v_vec = v_cache.row(s) + kv_h * hd;
                     for (size_t i = 0; i < hd; ++i) out_vec[i] += scores[s] * v_vec[i];
@@ -180,38 +191,63 @@ Matrix Model::forward(const std::vector<int32_t>& ids, bool last_only,
 
 Matrix Model::forward(const std::vector<int32_t>& ids, KVCache& cache, bool last_only,
                       std::vector<Matrix>* hidden_out) const {
-    if (ids.empty()) throw std::runtime_error("forward() needs at least one token");
-    if (cache.k_.size() != layers_.size() || cache.k_[0].cols != kv_dim_)
-        throw std::runtime_error("KV cache was made for a different model");
-    const size_t start = cache.size();
-    if (start + ids.size() > cache.capacity()) throw std::runtime_error("KV cache is full");
-    if (start + ids.size() > config_.max_position_embeddings)
-        throw std::runtime_error("sequence is longer than the model supports");
+    return run({BatchItem{ids.data(), ids.size(), &cache}}, last_only, hidden_out);
+}
 
-    const size_t T = ids.size();
+Matrix Model::forward_batch(const std::vector<BatchItem>& items) const {
+    return run(items, /*last_only=*/true, nullptr);
+}
+
+Matrix Model::run(const std::vector<BatchItem>& items, bool last_only,
+                  std::vector<Matrix>* hidden_out) const {
+    if (items.empty()) throw std::runtime_error("forward() needs at least one sequence");
+    std::vector<size_t> offsets, starts;  // first row of each item; its first position
+    size_t T = 0;
+    for (const BatchItem& item : items) {
+        if (item.n_ids == 0) throw std::runtime_error("forward() needs at least one token");
+        const KVCache& cache = *item.cache;
+        if (cache.k_.size() != layers_.size() || cache.k_[0].cols != kv_dim_)
+            throw std::runtime_error("KV cache was made for a different model");
+        const size_t start = cache.size();
+        if (start + item.n_ids > cache.capacity()) throw std::runtime_error("KV cache is full");
+        if (start + item.n_ids > config_.max_position_embeddings)
+            throw std::runtime_error("sequence is longer than the model supports");
+        for (const BatchItem& other : items)
+            if (&other != &item && other.cache == item.cache)
+                throw std::runtime_error("two batch items share a KV cache");
+        offsets.push_back(T);
+        starts.push_back(start);
+        T += item.n_ids;
+    }
     const size_t H = config_.hidden_size;
 
     Matrix h(T, H);
-    for (size_t t = 0; t < T; ++t) {
-        if (ids[t] < 0 || static_cast<uint32_t>(ids[t]) >= config_.vocab_size)
-            throw std::runtime_error("token id out of range");
-        weight_row(embed_, static_cast<size_t>(ids[t]), H, h.row(t));
-    }
+    for (size_t b = 0; b < items.size(); ++b)
+        for (size_t t = 0; t < items[b].n_ids; ++t) {
+            const int32_t id = items[b].ids[t];
+            if (id < 0 || static_cast<uint32_t>(id) >= config_.vocab_size)
+                throw std::runtime_error("token id out of range");
+            weight_row(embed_, static_cast<size_t>(id), H, h.row(offsets[b] + t));
+        }
     if (hidden_out) hidden_out->push_back(h);
 
     for (size_t li = 0; li < layers_.size(); ++li) {
         const Layer& layer = layers_[li];
-        add_in_place(h, attention(rmsnorm(h, layer.attn_norm, config_.rms_norm_eps), layer,
-                                  cache.k_[li], cache.v_[li], start));
+        add_in_place(h, attention(rmsnorm(h, layer.attn_norm, config_.rms_norm_eps), layer, li,
+                                  items, offsets, starts));
         add_in_place(h, mlp(rmsnorm(h, layer.mlp_norm, config_.rms_norm_eps), layer));
         if (hidden_out) hidden_out->push_back(h);
     }
-    cache.len_ = start + T;  // only once every layer has stored its keys and values
+    // Only once every layer has stored its keys and values.
+    for (size_t b = 0; b < items.size(); ++b) items[b].cache->len_ = starts[b] + items[b].n_ids;
 
     Matrix normed = rmsnorm(h, final_norm_, config_.rms_norm_eps);
     if (last_only) {
-        Matrix last(1, H);
-        for (size_t i = 0; i < H; ++i) last.row(0)[i] = normed.row(T - 1)[i];
+        Matrix last(items.size(), H);
+        for (size_t b = 0; b < items.size(); ++b) {
+            const float* src = normed.row(offsets[b] + items[b].n_ids - 1);
+            std::copy(src, src + H, last.row(b));
+        }
         return linear(last, lm_head_, config_.vocab_size);
     }
     return linear(normed, lm_head_, config_.vocab_size);

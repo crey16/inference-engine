@@ -35,131 +35,178 @@ Engine::Engine(const std::string& model_path, const std::string& tokenizer_path)
         throw std::runtime_error("tokenizer has fewer tokens than the model");
 }
 
-GenerateResult Engine::generate(const GenerateRequest& req) const {
-    using Clock = std::chrono::steady_clock;
-    GenerateResult result;
-    if (!req.prompt_ids.empty()) result.prompt_ids = req.prompt_ids;
-    else if (!req.messages.empty()) result.prompt_ids = tokenizer_.encode(format_chat(req.messages));
-    else result.prompt_ids = tokenizer_.encode(req.prompt);
-    if (result.prompt_ids.empty()) throw std::runtime_error("the prompt is empty");
-    for (const std::string& s : req.stop)
+namespace {
+double now_seconds() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+std::vector<int32_t> prompt_ids_of(const Tokenizer& tok, const GenerateRequest& req) {
+    if (!req.prompt_ids.empty()) return req.prompt_ids;
+    if (!req.messages.empty()) return tok.encode(format_chat(req.messages));
+    return tok.encode(req.prompt);
+}
+}  // namespace
+
+Sequence::Sequence(const Engine& engine, GenerateRequest request)
+    : engine_(engine),
+      req_(std::move(request)),
+      sampler_(req_.sampling),
+      cache_(engine.model().config(), 1) {
+    const Tokenizer& tok = engine_.tokenizer();
+    result_.prompt_ids = prompt_ids_of(tok, req_);
+    if (result_.prompt_ids.empty()) throw std::runtime_error("the prompt is empty");
+    for (const std::string& s : req_.stop) {
         if (s.empty()) throw std::runtime_error("stop strings must not be empty");
-
-    const ModelConfig& cfg = model_.config();
+        longest_stop_ = std::max(longest_stop_, s.size());
+    }
+    const ModelConfig& cfg = engine_.model().config();
     const int32_t eos = static_cast<int32_t>(cfg.eos_token_id);
-
-    std::optional<ChoiceConstraint> constraint;
-    if (!req.choice_ids.empty() || !req.choices.empty()) {
-        std::vector<std::vector<int32_t>> ids = req.choice_ids;
+    if (!req_.choice_ids.empty() || !req_.choices.empty()) {
+        std::vector<std::vector<int32_t>> ids = req_.choice_ids;
         if (ids.empty())
-            for (const std::string& c : req.choices) ids.push_back(tokenizer_.encode(c));
+            for (const std::string& c : req_.choices) ids.push_back(tok.encode(c));
         for (const std::vector<int32_t>& c : ids)
             for (int32_t id : c)
                 if (id < 0 || static_cast<uint32_t>(id) >= cfg.vocab_size || id == eos)
                     throw std::runtime_error("a choice contains a token the model cannot produce");
-        constraint.emplace(ids);
+        constraint_.emplace(ids);
     }
-    const size_t max_steps = constraint ? constraint->longest() : req.max_tokens;
-
-    const size_t n_prompt = result.prompt_ids.size();
-    if (n_prompt + max_steps > cfg.max_position_embeddings)
+    max_steps_ = constraint_ ? constraint_->longest() : req_.max_tokens;
+    const size_t n_prompt = result_.prompt_ids.size();
+    if (n_prompt + max_steps_ > cfg.max_position_embeddings)
         throw std::runtime_error("prompt plus max_tokens is longer than the model supports");
+    cache_ = KVCache(cfg, n_prompt + max_steps_);
+    pending_ = result_.prompt_ids;
+    start_time_now();
+    if (max_steps_ == 0) finish(FinishReason::Length);
+}
 
-    Sampler sampler(req.sampling);
-    KVCache cache(cfg, n_prompt + max_steps);
-    std::vector<float> masked;  // logits with forbidden tokens set to -infinity
+void Sequence::finish(FinishReason reason) {
+    result_.finish = reason;
+    done_ = true;
+    pending_.clear();
+}
 
-    size_t longest_stop = 0;
-    for (const std::string& s : req.stop) longest_stop = std::max(longest_stop, s.size());
+void Sequence::start_time_now() {
+    start_ = now_seconds();
+    first_token_ = start_;
+}
 
-    std::string& text = result.text;
-    size_t emitted = 0;  // bytes of `text` already passed to on_text
-    bool cancelled = false;
+void Sequence::cancel() {
+    if (!done_) finish(FinishReason::Cancelled);
+}
 
-    // Sends text[emitted, end) to the callback.
-    auto emit_until = [&](size_t end) {
-        if (end <= emitted) return;
-        if (req.on_text && !req.on_text(text.substr(emitted, end - emitted))) cancelled = true;
-        emitted = end;
-    };
+void Sequence::accept(const float* scores, size_t n_vocab) {
+    if (done_) throw std::runtime_error("accept() on a finished sequence");
+    const int32_t eos = static_cast<int32_t>(engine_.model().config().eos_token_id);
+    if (constraint_) {
+        // REVIEW(logit-masking): Forbidden tokens get a logit of minus
+        // infinity, so after softmax their probability is exactly 0.
+        // Masking happens BEFORE temperature, top-k and top-p, as in
+        // Hugging Face: the model's preferences among the allowed tokens
+        // are kept, and sampling settings still apply to them. At the end
+        // of a choice that a longer choice continues, end-of-text is
+        // allowed too: the model decides whether to stop there.
+        masked_.assign(n_vocab, -std::numeric_limits<float>::infinity());
+        for (int32_t a : constraint_->allowed()) masked_[static_cast<size_t>(a)] = scores[a];
+        if (constraint_->at_choice_end()) masked_[static_cast<size_t>(eos)] = scores[eos];
+        scores = masked_.data();
+    }
+    const int32_t id = sampler_.sample(scores, n_vocab);
+    if (steps_ == 0) first_token_ = now_seconds();
+    ++steps_;
 
-    const std::lock_guard<std::mutex> lock(run_mutex_);
-    const auto start = Clock::now();
-    auto first_token_time = start;
-    Matrix logits = model_.forward(result.prompt_ids, cache, /*last_only=*/true);
+    if (constraint_ && id == eos) {  // only allowed at the end of a choice
+        result_.choice = constraint_->matched_choice();
+        return finish(FinishReason::Choice);
+    }
+    if (req_.stop_at_eos && id == eos) return finish(FinishReason::EndOfText);
 
-    for (size_t step = 0; step < max_steps; ++step) {
-        const float* scores = logits.row(0);
-        if (constraint) {
-            // REVIEW(logit-masking): Forbidden tokens get a logit of minus
-            // infinity, so after softmax their probability is exactly 0.
-            // Masking happens BEFORE temperature, top-k and top-p, as in
-            // Hugging Face: the model's preferences among the allowed tokens
-            // are kept, and sampling settings still apply to them. At the end
-            // of a choice that a longer choice continues, end-of-text is
-            // allowed too: the model decides whether to stop there.
-            masked.assign(logits.cols, -std::numeric_limits<float>::infinity());
-            for (int32_t a : constraint->allowed()) masked[static_cast<size_t>(a)] = scores[a];
-            if (constraint->at_choice_end()) masked[static_cast<size_t>(eos)] = scores[eos];
-            scores = masked.data();
+    std::string& text = result_.text;
+    result_.ids.push_back(id);
+    const size_t before = text.size();
+    text += engine_.tokenizer().token_bytes(id);
+    if (constraint_) constraint_->advance(id);
+
+    // REVIEW(stop-strings): A stop string can arrive split across tokens
+    // ("\n" then "\n"), so after each token we search the new bytes plus
+    // the longest_stop - 1 bytes before them. For streaming, the last
+    // longest_stop - 1 bytes are held back: they might be the start of a
+    // stop string that the next token completes, and once printed they
+    // cannot be taken back.
+    if (longest_stop_ > 0) {
+        const size_t from = before >= longest_stop_ - 1 ? before - (longest_stop_ - 1) : 0;
+        size_t cut = std::string::npos;
+        for (const std::string& s : req_.stop) cut = std::min(cut, text.find(s, from));
+        if (cut != std::string::npos) {
+            text.resize(cut);
+            return finish(FinishReason::StopString);
         }
-        const int32_t id = sampler.sample(scores, logits.cols);
-        if (step == 0) first_token_time = Clock::now();
-
-        if (constraint && id == eos) {  // only allowed at the end of a choice
-            result.finish = FinishReason::Choice;
-            result.choice = constraint->matched_choice();
-            break;
-        }
-        if (req.stop_at_eos && id == eos) {
-            result.finish = FinishReason::EndOfText;
-            break;
-        }
-        result.ids.push_back(id);
-        const size_t before = text.size();
-        text += tokenizer_.token_bytes(id);
-        if (constraint) constraint->advance(id);
-
-        // REVIEW(stop-strings): A stop string can arrive split across tokens
-        // ("\n" then "\n"), so after each token we search the new bytes plus
-        // the longest_stop - 1 bytes before them. For streaming, the last
-        // longest_stop - 1 bytes are held back: they might be the start of a
-        // stop string that the next token completes, and once printed they
-        // cannot be taken back.
-        if (longest_stop > 0) {
-            const size_t from = before >= longest_stop - 1 ? before - (longest_stop - 1) : 0;
-            size_t cut = std::string::npos;
-            for (const std::string& s : req.stop) cut = std::min(cut, text.find(s, from));
-            if (cut != std::string::npos) {
-                text.resize(cut);
-                result.finish = FinishReason::StopString;
-                break;
-            }
-        }
-
-        size_t safe = complete_utf8_prefix(text);
-        if (longest_stop > 1) safe = std::min(safe, text.size() - std::min(text.size(), longest_stop - 1));
-        emit_until(safe);
-        if (cancelled) {
-            result.finish = FinishReason::Cancelled;
-            break;
-        }
-
-        if (constraint && constraint->finished()) {
-            result.finish = FinishReason::Choice;
-            result.choice = constraint->matched_choice();
-            break;
-        }
-
-        if (step + 1 < max_steps) logits = model_.forward({id}, cache, /*last_only=*/true);
     }
 
-    if (!cancelled) emit_until(text.size());  // whatever was held back
-    const auto end = Clock::now();
-    if (result.ids.empty() && result.finish != FinishReason::EndOfText) first_token_time = end;
-    result.prefill_seconds = std::chrono::duration<double>(first_token_time - start).count();
-    result.decode_seconds = std::chrono::duration<double>(end - first_token_time).count();
-    return result;
+    size_t safe = complete_utf8_prefix(text);
+    if (longest_stop_ > 1) safe = std::min(safe, text.size() - std::min(text.size(), longest_stop_ - 1));
+    if (safe > emitted_) {
+        const bool keep_going = !req_.on_text || req_.on_text(text.substr(emitted_, safe - emitted_));
+        emitted_ = safe;
+        if (!keep_going) return finish(FinishReason::Cancelled);
+    }
+
+    if (constraint_ && constraint_->finished()) {
+        result_.choice = constraint_->matched_choice();
+        return finish(FinishReason::Choice);
+    }
+    if (steps_ >= max_steps_) return finish(FinishReason::Length);
+    pending_.assign(1, id);
+}
+
+GenerateResult Sequence::take_result() {
+    if (!done_) throw std::runtime_error("take_result() before the sequence finished");
+    std::string& text = result_.text;
+    // Whatever was held back (not after a cancel: the caller asked to stop).
+    if (result_.finish != FinishReason::Cancelled && emitted_ < text.size() && req_.on_text)
+        req_.on_text(text.substr(emitted_));
+    emitted_ = text.size();
+    const double end = now_seconds();
+    if (steps_ == 0) first_token_ = end;
+    result_.prefill_seconds = first_token_ - start_;
+    result_.decode_seconds = end - first_token_;
+    return std::move(result_);
+}
+
+void Engine::step(const std::vector<Sequence*>& seqs) const {
+    if (seqs.empty()) return;
+    std::vector<BatchItem> items;
+    for (Sequence* s : seqs) {
+        if (s->done()) throw std::runtime_error("step() on a finished sequence");
+        items.push_back({s->pending().data(), s->pending().size(), &s->cache()});
+    }
+    Matrix logits;
+    {
+        const std::lock_guard<std::mutex> lock(run_mutex_);
+        logits = model_.forward_batch(items);
+    }
+    for (size_t i = 0; i < seqs.size(); ++i) seqs[i]->accept(logits.row(i), logits.cols);
+}
+
+GenerateResult Engine::generate(const GenerateRequest& req) const {
+    return std::move(generate_batch({req})[0]);
+}
+
+std::vector<GenerateResult> Engine::generate_batch(const std::vector<GenerateRequest>& requests) const {
+    std::vector<std::unique_ptr<Sequence>> seqs;
+    for (const GenerateRequest& r : requests) seqs.push_back(std::make_unique<Sequence>(*this, r));
+    for (auto& s : seqs) s->start_time_now();
+    for (;;) {
+        std::vector<Sequence*> active;
+        for (auto& s : seqs)
+            if (!s->done()) active.push_back(s.get());
+        if (active.empty()) break;
+        step(active);
+    }
+    std::vector<GenerateResult> results;
+    for (auto& s : seqs) results.push_back(s->take_result());
+    return results;
 }
 
 }  // namespace engine

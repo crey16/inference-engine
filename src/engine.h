@@ -8,11 +8,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "chat.h"
+#include "constraint.h"
 #include "model.h"
 #include "sampler.h"
 #include "tokenizer.h"
@@ -56,21 +59,77 @@ struct GenerateResult {
     double decode_seconds = 0.0;        // everything after that
 };
 
+class Engine;
+
+// REVIEW(sequence-state): One request in progress. Everything that belongs to
+// a single request (its token ids, KV cache, sampler, constraint, text and
+// streaming position) lives here, so any number of requests can advance
+// together, one token each per forward pass. generate(), generate_batch() and
+// the Scheduler all drive Sequences; the per-token rules (stop strings,
+// end-of-text, constraints, streaming) exist only once, in accept().
+class Sequence {
+public:
+    // Tokenizes and checks the request; throws std::runtime_error if it is
+    // invalid. The engine must outlive the Sequence.
+    Sequence(const Engine& engine, GenerateRequest request);
+
+    bool done() const { return done_; }
+    // Tokens to feed in the next forward pass (the prompt, then one token).
+    const std::vector<int32_t>& pending() const { return pending_; }
+    KVCache& cache() { return cache_; }
+    // Takes the logits for the last pending token: picks the next token,
+    // updates text, stop strings, constraint and streaming; may finish.
+    void accept(const float* logits, size_t n_vocab);
+    // Stops early (as if on_text returned false).
+    void cancel();
+    // Starts the clock for prefill_seconds (set at construction; call again
+    // when the sequence actually starts running, e.g. after waiting in a queue).
+    void start_time_now();
+    // The result; only once done().
+    GenerateResult take_result();
+
+private:
+    void finish(FinishReason reason);
+
+    const Engine& engine_;
+    GenerateRequest req_;
+    GenerateResult result_;
+    std::optional<ChoiceConstraint> constraint_;
+    Sampler sampler_;
+    KVCache cache_;
+    std::vector<int32_t> pending_;
+    std::vector<float> masked_;  // logits with forbidden tokens set to -infinity
+    size_t max_steps_ = 0;
+    size_t steps_ = 0;
+    size_t longest_stop_ = 0;
+    size_t emitted_ = 0;         // bytes of result_.text already passed to on_text
+    bool done_ = false;
+    double start_ = 0.0, first_token_ = 0.0;  // seconds, steady clock
+};
+
 class Engine {
 public:
     // A directory containing model.bin and tokenizer.bin.
     explicit Engine(const std::string& model_dir);
     Engine(const std::string& model_path, const std::string& tokenizer_path);
 
-    // REVIEW(api-state): All per-request state (token ids, KV cache, sampler)
-    // lives in local variables of generate(); the weights are shared and
-    // read-only. What is NOT per-request is the thread pool that the math
-    // runs on: it serves one caller at a time. So generate() takes a lock,
-    // and calls from several threads run one after another, never at the same
-    // time. Running many requests truly together is batching (milestone M13):
-    // one forward pass over several sequences, each with its own KV cache.
+    // REVIEW(api-state): All per-request state lives in a Sequence; the
+    // weights are shared and read-only. What is NOT per-request is the thread
+    // pool that the math runs on: it serves one caller at a time. So each
+    // forward pass (step) takes a lock, and calls from several threads take
+    // turns step by step. To run requests truly together, batch them
+    // (generate_batch, or the Scheduler for requests that arrive over time).
     // Do not call generate() from inside on_text (it would wait on itself).
     GenerateResult generate(const GenerateRequest& request) const;
+
+    // Runs several requests together: one forward pass per step for all of
+    // those still running. Each result is identical to generate() on that
+    // request alone; only the speed differs. Callbacks run on this thread.
+    std::vector<GenerateResult> generate_batch(const std::vector<GenerateRequest>& requests) const;
+
+    // One forward pass for every sequence in `seqs` (none may be done), then
+    // each accepts its next token. Used by generate_batch and the Scheduler.
+    void step(const std::vector<Sequence*>& seqs) const;
 
     const Model& model() const { return model_; }
     const Tokenizer& tokenizer() const { return tokenizer_; }

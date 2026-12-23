@@ -38,6 +38,13 @@ private:
     std::vector<Matrix> v_;
 };
 
+// One sequence in a batched forward pass: its new tokens and its own cache.
+struct BatchItem {
+    const int32_t* ids;  // the new tokens (not owned)
+    size_t n_ids;
+    KVCache* cache;      // each item needs a different cache
+};
+
 class Model {
 public:
     // Keeps pointers into `weights`, which must outlive the Model.
@@ -64,6 +71,16 @@ public:
     Matrix forward(const std::vector<int32_t>& new_ids, KVCache& cache,
                    bool last_only = false,
                    std::vector<Matrix>* hidden_out = nullptr) const;
+
+    // REVIEW(batching): Several sequences in ONE forward pass. Each item's new
+    // tokens become rows of the same matrices, so every weight matrix is read
+    // once for the whole batch; decode is limited by reading weights, so B
+    // sequences cost little more than one. Attention is the only step where
+    // rows interact, and it is done per item with that item's own cache and
+    // positions. Items may mix prompts and single decode tokens. Returns one
+    // row of logits per item, for its last new token. Each row's numbers are
+    // bit-identical to running that item alone.
+    Matrix forward_batch(const std::vector<BatchItem>& items) const;
 
     // Greedy decoding: repeatedly append the highest-scoring next token.
     //
@@ -94,8 +111,11 @@ private:
         WeightRef down_proj;   // [hidden, intermediate]
     };
 
-    Matrix attention(const Matrix& x, const Layer& layer, Matrix& k_cache, Matrix& v_cache,
-                     size_t start_pos) const;
+    Matrix run(const std::vector<BatchItem>& items, bool last_only,
+               std::vector<Matrix>* hidden_out) const;
+    Matrix attention(const Matrix& x, const Layer& layer, size_t li,
+                     const std::vector<BatchItem>& items, const std::vector<size_t>& offsets,
+                     const std::vector<size_t>& starts) const;
     Matrix mlp(const Matrix& x, const Layer& layer) const;
 
     ModelConfig config_;

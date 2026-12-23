@@ -261,10 +261,40 @@ static int compare_cmd(int argc, char** argv) {
     return 0;
 }
 
+// Decode throughput with `batch` sequences generating together: all prompts
+// are processed in one pass, then every step makes one token for each.
+static int bench_batch(const std::string& dir, size_t n_prompt, size_t n_gen, size_t runs,
+                       size_t batch) {
+    const engine::Engine eng(dir);
+    const std::vector<int32_t> text = eng.tokenizer().encode(
+        "The quick brown fox jumps over the lazy dog while the sun sets slowly behind the hills. ");
+    std::vector<engine::GenerateRequest> reqs(batch);
+    for (size_t b = 0; b < batch; ++b) {
+        for (size_t i = 0; i < n_prompt; ++i) reqs[b].prompt_ids.push_back(text[(i + b) % text.size()]);
+        reqs[b].max_tokens = n_gen;
+        reqs[b].stop_at_eos = false;
+    }
+    std::printf("model %s: batch %zu, prompt %zu tokens each, generate %zu each, %zu runs (median), %zu threads\n",
+                dir.c_str(), batch, n_prompt, n_gen, runs, engine::num_threads());
+    eng.generate_batch(reqs);  // warm-up
+    std::vector<double> prefill, decode;
+    for (size_t r = 0; r < runs; ++r) {
+        const std::vector<engine::GenerateResult> res = eng.generate_batch(reqs);
+        prefill.push_back(res[0].prefill_seconds);
+        decode.push_back(res[0].decode_seconds);
+    }
+    std::sort(prefill.begin(), prefill.end());
+    std::sort(decode.begin(), decode.end());
+    const double pf = prefill[runs / 2], dc = decode[runs / 2];
+    std::printf("batch %-3zu   time to first token %8.1f ms | decode %7.1f tokens/s in total, %6.2f per sequence\n",
+                batch, pf * 1e3, batch * (n_gen - 1) / dc, (n_gen - 1) / dc);
+    return 0;
+}
+
 static int bench_cmd(int argc, char** argv) {
     if (argc < 3) throw std::runtime_error("usage: engine bench <model dir> [options]");
     const std::string dir = argv[2];
-    size_t n_prompt = 64, n_gen = 64, runs = 3;
+    size_t n_prompt = 64, n_gen = 64, runs = 3, batch = 1;
     bool compare = false;
     for (int i = 3; i < argc; ++i) {
         const std::string a = argv[i];
@@ -276,10 +306,13 @@ static int bench_cmd(int argc, char** argv) {
         else if (a == "--gen") n_gen = value();
         else if (a == "--runs") runs = value();
         else if (a == "--compare") compare = true;
+        else if (a == "--batch") batch = value();
         else if (a == "--threads") engine::set_num_threads(value());
         else throw std::runtime_error("unknown option " + a);
     }
-    if (n_prompt == 0 || n_gen == 0 || runs == 0) throw std::runtime_error("values must be > 0");
+    if (n_prompt == 0 || n_gen == 0 || runs == 0 || batch == 0)
+        throw std::runtime_error("values must be > 0");
+    if (batch > 1) return bench_batch(dir, n_prompt, n_gen, runs, batch);
 
     WeightFile weights(dir + "/model.bin");
     engine::Model model(weights);
@@ -370,7 +403,7 @@ int main(int argc, char** argv) {
                  "                       [--temp T] [--top-k K] [--top-p P] [--seed S] [--stop STR]... [--choice STR]...\n"
                  "                       [--chat] [--system STR]\n"
                  "                       [--threads N]\n"
-                 "       engine bench <model dir> [--prompt N] [--gen N] [--runs R] [--compare]\n"
+                 "       engine bench <model dir> [--prompt N] [--gen N] [--runs R] [--compare] [--batch B]\n"
                  "                    [--threads N]\n"
                  "       engine compare <model dir A> <model dir B> <text file> [--tokens N]\n"
                  "  Threads default to the number of performance cores.\n");

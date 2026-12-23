@@ -30,6 +30,28 @@ TEST(SmolLM2_135M, MatchesPyTorchReference) {
     EXPECT_TRUE(report.passed(kLogitTolerance)) << format_report(report);
 }
 
+// SmolLM2-1.7B-Instruct, the model for chat use: same check as above
+// (about 10 seconds; skipped if not exported).
+TEST(SmolLM2_1_7B_Instruct, MatchesPyTorchReference) {
+    const std::string dir = test::source_path("models/smollm2-1.7b-instruct");
+    if (!std::filesystem::exists(dir + "/model.bin") || !std::filesystem::exists(dir + "/reference.bin"))
+        GTEST_SKIP() << "models/smollm2-1.7b-instruct not exported; see tools/export_weights.py";
+    WeightFile weights(dir + "/model.bin");
+    WeightFile reference(dir + "/reference.bin");
+    Model model(weights);
+    const VerifyReport report = verify(model, reference, kGreedyTokens);
+    EXPECT_TRUE(report.passed(kLogitTolerance)) << format_report(report);
+
+    // The chat format end to end: the reply ends at <|im_end|>.
+    const Engine eng(dir);
+    GenerateRequest req;
+    req.messages = {{"user", "What is the capital of France? Answer in one word."}};
+    req.max_tokens = 20;
+    const GenerateResult r = eng.generate(req);
+    EXPECT_EQ(r.finish, FinishReason::EndOfText);
+    EXPECT_NE(r.text.find("Paris"), std::string::npos) << r.text;
+}
+
 // The library API on the real model: greedy tokens equal PyTorch's, and text
 // streams correctly on a prompt that invites multi-byte characters.
 TEST(SmolLM2_135M, EngineApiMatchesPyTorchGreedy) {

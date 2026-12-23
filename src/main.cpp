@@ -3,7 +3,8 @@
 //   engine verify <model.bin> <reference.bin>  compare our output with the reference
 //   engine tokenize <tokenizer.bin> <text>     show the token ids and pieces of a text
 //   engine generate <model dir> <prompt> [n] [--temp T] [--top-k K] [--top-p P] [--seed S]
-//                                              [--stop STR]... [--choice STR]... [--threads N]
+//                                              [--stop STR]... [--choice STR]... [--chat]
+//                                              [--system STR] [--threads N]
 //                                              continue a prompt with n tokens (default 32);
 //                                              greedy unless --temp is above 0
 //   engine bench <model dir> [--prompt N] [--gen N] [--runs R] [--compare] [--threads N]
@@ -144,7 +145,7 @@ static int generate_cmd(const std::string& dir, engine::GenerateRequest req) {
     engine::Sampler check(req.sampling);  // rejects bad settings before the model loads
     const engine::Engine eng(dir);
 
-    std::printf("%s", req.prompt.c_str());
+    std::printf("%s", req.messages.empty() ? req.prompt.c_str() : engine::format_chat(req.messages).c_str());
     std::fflush(stdout);
     req.on_text = [](const std::string& piece) {
         std::fwrite(piece.data(), 1, piece.size(), stdout);
@@ -183,11 +184,13 @@ static std::string unescape(const std::string& s) {
 }
 
 // Parses: <model dir> <prompt> [n] [--temp T] [--top-k K] [--top-p P] [--seed S]
-//         [--stop STR]... [--choice STR]... [--threads N]
+//         [--stop STR]... [--choice STR]... [--chat] [--system STR] [--threads N]
 static int generate_main(int argc, char** argv) {
     std::vector<std::string> positional;
     engine::GenerateRequest req;
     bool seed_given = false;
+    bool chat = false;      // wrap the prompt as a user message (instruct models)
+    std::string system;     // optional system message for --chat
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         auto value = [&]() -> std::string {
@@ -200,6 +203,8 @@ static int generate_main(int argc, char** argv) {
         else if (a == "--seed") { req.sampling.seed = std::stoull(value()); seed_given = true; }
         else if (a == "--stop") req.stop.push_back(unescape(value()));
         else if (a == "--choice") req.choices.push_back(unescape(value()));
+        else if (a == "--chat") chat = true;
+        else if (a == "--system") system = unescape(value());
         else if (a == "--threads") engine::set_num_threads(std::stoul(value()));
         else if (a.rfind("--", 0) == 0) throw std::runtime_error("unknown option " + a);
         else positional.push_back(a);
@@ -209,6 +214,12 @@ static int generate_main(int argc, char** argv) {
     // No seed given: pick one, and print it so an interesting run can be repeated.
     if (!seed_given) req.sampling.seed = std::random_device{}();
     req.prompt = positional[1];
+    if (chat) {
+        if (!system.empty()) req.messages.push_back({"system", system});
+        req.messages.push_back({"user", positional[1]});
+    } else if (!system.empty()) {
+        throw std::runtime_error("--system needs --chat");
+    }
     req.max_tokens = positional.size() == 3 ? std::stoul(positional[2]) : 32;
     return generate_cmd(positional[0], std::move(req));
 }
@@ -325,6 +336,7 @@ int main(int argc, char** argv) {
                  "       engine tokenize <tokenizer.bin> <text>\n"
                  "       engine generate <model dir> <prompt> [n_tokens]\n"
                  "                       [--temp T] [--top-k K] [--top-p P] [--seed S] [--stop STR]... [--choice STR]...\n"
+                 "                       [--chat] [--system STR]\n"
                  "                       [--threads N]\n"
                  "       engine bench <model dir> [--prompt N] [--gen N] [--runs R] [--compare]\n"
                  "                    [--threads N]\n"

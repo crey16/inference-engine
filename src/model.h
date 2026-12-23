@@ -5,6 +5,7 @@
 #include <functional>
 #include <vector>
 
+#include "ops.h"
 #include "sampler.h"
 #include "tensor.h"
 #include "weights.h"
@@ -83,14 +84,14 @@ public:
 private:
     struct Layer {
         const float* attn_norm;   // [hidden]
-        const float* q_proj;      // [hidden, hidden]
-        const float* k_proj;      // [kv_dim, hidden]
-        const float* v_proj;      // [kv_dim, hidden]
-        const float* o_proj;      // [hidden, hidden]
+        WeightRef q_proj;      // [hidden, hidden]
+        WeightRef k_proj;      // [kv_dim, hidden]
+        WeightRef v_proj;      // [kv_dim, hidden]
+        WeightRef o_proj;      // [hidden, hidden]
         const float* mlp_norm;    // [hidden]
-        const float* gate_proj;   // [intermediate, hidden]
-        const float* up_proj;     // [intermediate, hidden]
-        const float* down_proj;   // [hidden, intermediate]
+        WeightRef gate_proj;   // [intermediate, hidden]
+        WeightRef up_proj;     // [intermediate, hidden]
+        WeightRef down_proj;   // [hidden, intermediate]
     };
 
     Matrix attention(const Matrix& x, const Layer& layer, Matrix& k_cache, Matrix& v_cache,
@@ -100,9 +101,9 @@ private:
     ModelConfig config_;
     size_t head_dim_;
     size_t kv_dim_;                 // n_kv_heads * head_dim
-    const float* embed_;            // [vocab, hidden]
+    WeightRef embed_;               // [vocab, hidden], float32 or float16
     const float* final_norm_;       // [hidden]
-    const float* lm_head_;          // [vocab, hidden]; equals embed_ if tied
+    WeightRef lm_head_;             // [vocab, hidden]; equals embed_ if tied
     std::vector<Layer> layers_;
     std::vector<float> inv_freq_;   // [head_dim / 2], for RoPE
 };

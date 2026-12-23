@@ -62,7 +62,8 @@ if(ENGINE_BUILD_TESTS)
     tests/thread_pool_test.cpp
     tests/engine_test.cpp
     tests/constraint_test.cpp
-    tests/chat_test.cpp)
+    tests/chat_test.cpp
+    tests/f16_test.cpp)
   target_link_libraries(engine_tests PRIVATE engine_core GTest::gtest_main)
   target_compile_definitions(engine_tests PRIVATE ENGINE_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
   gtest_discover_tests(engine_tests)

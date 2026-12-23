@@ -33,7 +33,14 @@ struct ModelConfig {
 };
 static_assert(sizeof(ModelConfig) == 48, "ModelConfig must match the exporter");
 
-enum class DType : uint32_t { F32 = 0, I32 = 1 };
+// REVIEW(float16): F16 is IEEE half precision: 1 sign bit, 5 exponent bits,
+// 10 mantissa bits (about 3 decimal digits, largest value 65,504). Weights
+// stored this way take half the bytes of float32, and decode speed is limited
+// by how many bytes are read per token. All arithmetic still happens in
+// float32: values are converted as they are loaded.
+enum class DType : uint32_t { F32 = 0, I32 = 1, F16 = 2 };
+
+size_t dtype_size(DType t);  // bytes per element
 
 // A non-owning view of one tensor inside the mapped file. It is only valid
 // while the WeightFile it came from is alive.
@@ -46,6 +53,7 @@ struct TensorView {
     uint64_t num_elements() const;
     const float* f32() const;      // throws if dtype is not F32
     const int32_t* i32() const;    // throws if dtype is not I32
+    const uint16_t* f16() const;   // throws if dtype is not F16 (raw half-precision bits)
 };
 
 class WeightFile {

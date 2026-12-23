@@ -20,6 +20,15 @@ const float* weight(const WeightFile& file, const std::string& name,
     return t.f32();
 }
 
+// Same check for a weight matrix, which may be float32 or float16.
+WeightRef matrix(const WeightFile& file, const std::string& name,
+                 std::vector<uint64_t> expected_shape) {
+    const TensorView& t = file.get(name);
+    if (t.shape != expected_shape) throw std::runtime_error(name + ": unexpected shape");
+    if (t.dtype == DType::F16) return WeightRef(t.f16());
+    return WeightRef(t.f32());
+}
+
 void add_in_place(Matrix& a, const Matrix& b) {
     for (size_t i = 0; i < a.data.size(); ++i) a.data[i] += b.data[i];
 }
@@ -48,22 +57,22 @@ Model::Model(const WeightFile& file) : config_(file.config()) {
     kv_dim_ = config_.n_kv_heads * head_dim_;
     const uint64_t K = kv_dim_;
 
-    embed_ = weight(file, "model.embed_tokens.weight", {V, H});
+    embed_ = matrix(file, "model.embed_tokens.weight", {V, H});
     final_norm_ = weight(file, "model.norm.weight", {H});
-    lm_head_ = config_.tie_word_embeddings ? embed_ : weight(file, "lm_head.weight", {V, H});
+    lm_head_ = config_.tie_word_embeddings ? embed_ : matrix(file, "lm_head.weight", {V, H});
 
     for (uint32_t i = 0; i < config_.n_layers; ++i) {
         const std::string p = "model.layers." + std::to_string(i) + ".";
         Layer l{};
         l.attn_norm = weight(file, p + "input_layernorm.weight", {H});
-        l.q_proj = weight(file, p + "self_attn.q_proj.weight", {H, H});
-        l.k_proj = weight(file, p + "self_attn.k_proj.weight", {K, H});
-        l.v_proj = weight(file, p + "self_attn.v_proj.weight", {K, H});
-        l.o_proj = weight(file, p + "self_attn.o_proj.weight", {H, H});
+        l.q_proj = matrix(file, p + "self_attn.q_proj.weight", {H, H});
+        l.k_proj = matrix(file, p + "self_attn.k_proj.weight", {K, H});
+        l.v_proj = matrix(file, p + "self_attn.v_proj.weight", {K, H});
+        l.o_proj = matrix(file, p + "self_attn.o_proj.weight", {H, H});
         l.mlp_norm = weight(file, p + "post_attention_layernorm.weight", {H});
-        l.gate_proj = weight(file, p + "mlp.gate_proj.weight", {I, H});
-        l.up_proj = weight(file, p + "mlp.up_proj.weight", {I, H});
-        l.down_proj = weight(file, p + "mlp.down_proj.weight", {H, I});
+        l.gate_proj = matrix(file, p + "mlp.gate_proj.weight", {I, H});
+        l.up_proj = matrix(file, p + "mlp.up_proj.weight", {I, H});
+        l.down_proj = matrix(file, p + "mlp.down_proj.weight", {H, I});
         layers_.push_back(l);
     }
 
@@ -179,8 +188,7 @@ Matrix Model::forward(const std::vector<int32_t>& ids, KVCache& cache, bool last
     for (size_t t = 0; t < T; ++t) {
         if (ids[t] < 0 || static_cast<uint32_t>(ids[t]) >= config_.vocab_size)
             throw std::runtime_error("token id out of range");
-        const float* src = embed_ + static_cast<size_t>(ids[t]) * H;
-        for (size_t i = 0; i < H; ++i) h.row(t)[i] = src[i];
+        weight_row(embed_, static_cast<size_t>(ids[t]), H, h.row(t));
     }
     if (hidden_out) hidden_out->push_back(h);
 

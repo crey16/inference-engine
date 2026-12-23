@@ -25,6 +25,7 @@ VERSION = 1
 ALIGN = 64          # tensor data starts on 64-byte boundaries
 DTYPE_F32 = 0
 DTYPE_I32 = 1
+DTYPE_F16 = 2
 
 PROMPTS = [
     "The capital of France is",
@@ -42,6 +43,8 @@ def write_container(path: Path, config_bytes: bytes, tensors: dict) -> None:
             dtype = DTYPE_F32
         elif arr.dtype == np.int32:
             dtype = DTYPE_I32
+        elif arr.dtype == np.float16:
+            dtype = DTYPE_F16
         else:
             raise TypeError(f"{name}: unsupported dtype {arr.dtype}")
         entries.append((name.encode("utf-8"), dtype, arr))
@@ -93,8 +96,10 @@ def read_container(path: Path):
         dtype, ndim = struct.unpack_from("<II", data, pos); pos += 8
         shape = struct.unpack_from(f"<{ndim}Q", data, pos); pos += 8 * ndim
         offset, nbytes = struct.unpack_from("<QQ", data, pos); pos += 16
-        np_dtype = np.dtype("<f4") if dtype == DTYPE_F32 else np.dtype("<i4")
-        tensors[name] = np.frombuffer(data, np_dtype, nbytes // 4, offset).reshape(shape)
+        np_dtype = {DTYPE_F32: np.dtype("<f4"), DTYPE_I32: np.dtype("<i4"),
+                    DTYPE_F16: np.dtype("<f2")}[dtype]
+        tensors[name] = np.frombuffer(data, np_dtype, nbytes // np_dtype.itemsize,
+                                      offset).reshape(shape)
     return config_bytes, tensors
 
 
@@ -115,7 +120,9 @@ def load_model(path: Path):
         bos_token_id=bos, eos_token_id=eos, tie_word_embeddings=bool(tied),
     )
     model = LlamaForCausalLM(cfg).eval()
-    state = {k: torch.from_numpy(v.copy()) for k, v in tensors.items()}
+    # float16 tensors are widened to float32: PyTorch then computes exactly
+    # what the engine computes (float16 weights, float32 arithmetic).
+    state = {k: torch.from_numpy(v.astype(np.float32)) for k, v in tensors.items()}
     missing, unexpected = model.load_state_dict(state, strict=False)
     allowed_missing = {"lm_head.weight"} if tied else set()
     if set(missing) - allowed_missing or unexpected:
@@ -178,14 +185,17 @@ def check_supported(cfg) -> None:
         raise SystemExit("Unsupported model:\n  " + "\n  ".join(problems))
 
 
-def export_model(model, out_dir: Path) -> None:
+def export_model(model, out_dir: Path, f16: bool = False) -> None:
+    """With f16, weight matrices (2-D tensors) are stored as float16; norm
+    weights stay float32 (they are tiny and sensitive)."""
     cfg = model.config
     tied = is_tied(model)
     tensors = {}
     for name, param in model.state_dict().items():
         if name == "lm_head.weight" and tied:
             continue  # same data as model.embed_tokens.weight
-        tensors[name] = param.detach().to(torch.float32).cpu().numpy()
+        arr = param.detach().to(torch.float32).cpu().numpy()
+        tensors[name] = arr.astype(np.float16) if f16 and arr.ndim == 2 else arr
     write_container(out_dir / "model.bin", pack_config(cfg, tied), tensors)
     total = sum(t.size for t in tensors.values())
     print(f"model.bin: {len(tensors)} tensors, {total / 1e6:.1f}M parameters")

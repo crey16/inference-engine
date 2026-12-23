@@ -8,6 +8,7 @@
 #include <cstddef>
 
 #include "tensor.h"
+#include "weights.h"
 
 namespace engine {
 
@@ -17,9 +18,24 @@ namespace engine {
 void set_num_threads(size_t n);
 size_t num_threads();
 
+// A weight matrix in the file, float32 or float16. Non-owning.
+struct WeightRef {
+    const void* data = nullptr;
+    DType dtype = DType::F32;
+    WeightRef() = default;
+    WeightRef(const float* p) : data(p), dtype(DType::F32) {}  // NOLINT: implicit on purpose
+    WeightRef(const uint16_t* p) : data(p), dtype(DType::F16) {}
+    const float* f32() const { return static_cast<const float*>(data); }
+    const uint16_t* f16() const { return static_cast<const uint16_t*>(data); }
+};
+
 // y = x * W^T. `W` is [out_features, x.cols], row-major (Hugging Face layout).
 // Returns [x.rows, out_features]. This is where almost all the time goes.
-Matrix linear(const Matrix& x, const float* W, size_t out_features);
+// Float16 weights are converted to float32 as they are read; sums are float32.
+Matrix linear(const Matrix& x, WeightRef W, size_t out_features);
+
+// Copies row `row` of a [rows, n] weight matrix into out[0..n) as float32.
+void weight_row(WeightRef W, size_t row, size_t n, float* out);
 
 // Root-mean-square normalization, applied to each row independently:
 //   y = x / sqrt(mean(x^2) + eps) * weight
@@ -37,5 +53,13 @@ void apply_rope(float* vec, size_t head_dim, size_t pos, const float* inv_freq);
 
 // Sum of a[i] * b[i].
 float dot(const float* a, const float* b, size_t n);
+
+// Same, with b in float16 (raw bits).
+float dot_f16(const float* a, const uint16_t* b, size_t n);
+
+// Half-precision bits to float32, and float32 to the nearest half (ties to
+// even), done in software so the result is the same on every CPU.
+float half_to_float(uint16_t h);
+uint16_t float_to_half(float f);
 
 }  // namespace engine

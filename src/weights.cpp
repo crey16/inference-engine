@@ -67,6 +67,13 @@ const float* TensorView::f32() const {
     return static_cast<const float*>(data);
 }
 
+size_t dtype_size(DType t) { return t == DType::F16 ? 2 : 4; }
+
+const uint16_t* TensorView::f16() const {
+    if (dtype != DType::F16) throw std::runtime_error("tensor is not float16");
+    return static_cast<const uint16_t*>(data);
+}
+
 const int32_t* TensorView::i32() const {
     if (dtype != DType::I32) throw std::runtime_error("tensor is not int32");
     return static_cast<const int32_t*>(data);
@@ -114,7 +121,7 @@ WeightFile::WeightFile(const std::string& path) {
             std::string name = cur.read_string(cur.read<uint32_t>());
             TensorView t{};
             uint32_t dtype = cur.read<uint32_t>();
-            if (dtype > 1) throw std::runtime_error(name + ": unknown dtype");
+            if (dtype > 2) throw std::runtime_error(name + ": unknown dtype");
             t.dtype = static_cast<DType>(dtype);
             uint32_t ndim = cur.read<uint32_t>();
             for (uint32_t d = 0; d < ndim; ++d) t.shape.push_back(cur.read<uint64_t>());
@@ -123,7 +130,7 @@ WeightFile::WeightFile(const std::string& path) {
 
             if (offset > map_size_ || t.nbytes > map_size_ - offset)
                 throw std::runtime_error(name + ": data lies outside the file");
-            if (t.nbytes != t.num_elements() * 4)
+            if (t.nbytes != t.num_elements() * dtype_size(t.dtype))
                 throw std::runtime_error(name + ": size does not match shape");
             if (offset % alignof(float) != 0)
                 throw std::runtime_error(name + ": data is misaligned");

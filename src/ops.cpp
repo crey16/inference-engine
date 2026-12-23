@@ -1,6 +1,7 @@
 #include "ops.h"
 
 #include <cmath>
+#include <cstring>
 #include <memory>
 
 #if defined(__ARM_NEON)
@@ -60,20 +61,115 @@ float dot(const float* a, const float* b, size_t n) {
 // write the same memory, so no locks are needed inside the loop, and each
 // thread reads only its own slice of W. Splitting by row (token) instead
 // would give nothing to parallelize during decode, where there is one row.
-Matrix linear(const Matrix& x, const float* W, size_t out_features) {
+Matrix linear(const Matrix& x, WeightRef W, size_t out_features) {
     const size_t in_features = x.cols;
     Matrix y(x.rows, out_features);
     auto work = [&](size_t j_begin, size_t j_end) {
         for (size_t r = 0; r < x.rows; ++r) {
             const float* in = x.row(r);
             float* out = y.row(r);
-            for (size_t j = j_begin; j < j_end; ++j)
-                out[j] = dot(in, W + j * in_features, in_features);
+            if (W.dtype == DType::F16) {
+                for (size_t j = j_begin; j < j_end; ++j)
+                    out[j] = dot_f16(in, W.f16() + j * in_features, in_features);
+            } else {
+                for (size_t j = j_begin; j < j_end; ++j)
+                    out[j] = dot(in, W.f32() + j * in_features, in_features);
+            }
         }
     };
     if (g_pool) g_pool->parallel_for(out_features, work);
     else work(0, out_features);
     return y;
+}
+
+void weight_row(WeightRef W, size_t row, size_t n, float* out) {
+    if (W.dtype == DType::F16) {
+        const uint16_t* src = W.f16() + row * n;
+        for (size_t i = 0; i < n; ++i) out[i] = half_to_float(src[i]);
+    } else {
+        const float* src = W.f32() + row * n;
+        for (size_t i = 0; i < n; ++i) out[i] = src[i];
+    }
+}
+
+// REVIEW(half-conversion): A half has 1 sign, 5 exponent (bias 15) and 10
+// mantissa bits; a float has 1, 8 (bias 127) and 23. Normal numbers: keep the
+// sign, re-bias the exponent, shift the mantissa left by 13. Two special
+// cases: exponent 0 means zero or a "subnormal" (no implicit leading 1, so it
+// must be normalized), and exponent 31 means infinity or NaN.
+float half_to_float(uint16_t h) {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+    uint32_t exp = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x3FFu;
+    uint32_t bits;
+    if (exp == 0x1F) {
+        bits = sign | 0x7F800000u | (mant << 13);            // inf or NaN
+    } else if (exp != 0) {
+        bits = sign | ((exp + 112) << 23) | (mant << 13);     // normal: 127 - 15 = 112
+    } else if (mant == 0) {
+        bits = sign;                                          // +-0
+    } else {                                                  // subnormal: normalize
+        exp = 113;
+        while ((mant & 0x400u) == 0) { mant <<= 1; --exp; }
+        bits = sign | (exp << 23) | ((mant & 0x3FFu) << 13);
+    }
+    float f;
+    std::memcpy(&f, &bits, sizeof f);
+    return f;
+}
+
+uint16_t float_to_half(float f) {
+    uint32_t x;
+    std::memcpy(&x, &f, sizeof x);
+    const uint16_t sign = static_cast<uint16_t>((x >> 16) & 0x8000u);
+    const uint32_t abs = x & 0x7FFFFFFFu;
+    if (abs >= 0x7F800000u)                                   // inf or NaN
+        return sign | 0x7C00u | (abs > 0x7F800000u ? 0x200u : 0u);
+    if (abs >= 0x477FF000u) return sign | 0x7C00u;            // rounds above 65504: inf
+    if (abs < 0x38800000u) {                                  // below the smallest normal half
+        if (abs < 0x33000000u) return sign;                   // rounds to zero
+        const uint32_t e = abs >> 23;
+        const uint32_t m = (abs & 0x7FFFFFu) | 0x800000u;
+        // Subnormal half = round(f / 2^-24). With f = m * 2^(e - 150) (m has
+        // its implicit leading 1), that is m >> (126 - e), rounded to even.
+        const uint32_t shift = 126 - e;
+        const uint32_t half = m >> shift;
+        const uint32_t rest = m & ((1u << shift) - 1);
+        const uint32_t mid = 1u << (shift - 1);
+        return sign | static_cast<uint16_t>(half + (rest > mid || (rest == mid && (half & 1))));
+    }
+    const uint32_t rebiased = abs - (112u << 23);             // exponent from bias 127 to 15
+    const uint32_t half = rebiased >> 13;
+    const uint32_t rest = rebiased & 0x1FFFu;
+    return sign | static_cast<uint16_t>(half + (rest > 0x1000u || (rest == 0x1000u && (half & 1))));
+}
+
+// REVIEW(f16-dot): Same as dot(), but b is float16. NEON loads 8 halves
+// (16 bytes) and converts them to two vectors of 4 floats with vcvt_f32_f16,
+// a single instruction each; the multiply-adds are float32. Reading half the
+// bytes is the point: decode speed is set by memory traffic, not arithmetic.
+float dot_f16(const float* a, const uint16_t* b, size_t n) {
+    size_t i = 0;
+#if defined(__ARM_NEON)
+    float32x4_t acc0 = vdupq_n_f32(0.0f), acc1 = acc0, acc2 = acc0, acc3 = acc0;
+    for (; i + 16 <= n; i += 16) {
+        const float16x8_t h0 = vreinterpretq_f16_u16(vld1q_u16(b + i));
+        const float16x8_t h1 = vreinterpretq_f16_u16(vld1q_u16(b + i + 8));
+        acc0 = vfmaq_f32(acc0, vld1q_f32(a + i), vcvt_f32_f16(vget_low_f16(h0)));
+        acc1 = vfmaq_f32(acc1, vld1q_f32(a + i + 4), vcvt_high_f32_f16(h0));
+        acc2 = vfmaq_f32(acc2, vld1q_f32(a + i + 8), vcvt_f32_f16(vget_low_f16(h1)));
+        acc3 = vfmaq_f32(acc3, vld1q_f32(a + i + 12), vcvt_high_f32_f16(h1));
+    }
+    // Same 4-wide tail as dot(), so both add in the same order: on the same
+    // values the two functions give bit-identical results.
+    for (; i + 4 <= n; i += 4)
+        acc0 = vfmaq_f32(acc0, vld1q_f32(a + i), vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(b + i))));
+    float sum = vaddvq_f32(vaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3)));
+#else
+    float sum = 0.0f;
+#endif
+    for (; i < n; ++i) sum += a[i] * half_to_float(b[i]);
+    return sum;
 }
 
 Matrix rmsnorm(const Matrix& x, const float* weight, float eps) {

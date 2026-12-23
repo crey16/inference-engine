@@ -52,6 +52,24 @@ TEST(SmolLM2_1_7B_Instruct, MatchesPyTorchReference) {
     EXPECT_NE(r.text.find("Paris"), std::string::npos) << r.text;
 }
 
+// The float16 conversions (tools/convert_model.py), each against PyTorch
+// running the same rounded weights. Skipped for any that are not converted.
+TEST(Float16Models, MatchPyTorchReference) {
+    size_t checked = 0;
+    for (const char* name : {"models/smollm2-135m-f16", "models/smollm2-1.7b-instruct-f16"}) {
+        const std::string dir = test::source_path(name);
+        if (!std::filesystem::exists(dir + "/model.bin")) continue;
+        WeightFile weights(dir + "/model.bin");
+        WeightFile reference(dir + "/reference.bin");
+        EXPECT_EQ(weights.get("model.embed_tokens.weight").dtype, DType::F16) << name;
+        Model model(weights);
+        const VerifyReport report = verify(model, reference, kGreedyTokens);
+        EXPECT_TRUE(report.passed(kLogitTolerance)) << name << "\n" << format_report(report);
+        ++checked;
+    }
+    if (checked == 0) GTEST_SKIP() << "no float16 models; see tools/convert_model.py";
+}
+
 // The library API on the real model: greedy tokens equal PyTorch's, and text
 // streams correctly on a prompt that invites multi-byte characters.
 TEST(SmolLM2_135M, EngineApiMatchesPyTorchGreedy) {

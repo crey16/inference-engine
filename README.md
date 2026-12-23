@@ -1,12 +1,14 @@
 # inference-engine
 
-An LLM inference engine written from scratch in C++17: about 2,000 lines, no ML or math
-libraries. It loads a Llama-architecture model ([SmolLM2](https://huggingface.co/HuggingFaceTB/SmolLM2-135M)),
-tokenizes text, and generates with a KV cache, a multithreaded SIMD matrix multiply, and
-temperature / top-k / top-p sampling.
+An LLM inference engine written from scratch in C++17: about 2,500 lines, no ML or math
+libraries. It loads Llama-architecture models ([SmolLM2](https://huggingface.co/HuggingFaceTB/SmolLM2-135M)
+135M and 1.7B-Instruct), tokenizes text, and generates with a KV cache, a multithreaded SIMD
+matrix multiply, temperature / top-k / top-p sampling, a chat format, and constrained output
+(answer with exactly one of a list of choices).
 
-On an Apple M4 Pro CPU it generates text **1.3-1.7x faster than llama.cpp** (1, 6 and 8
-threads) for the same model and float32 weights, with **byte-identical output**.
+On an Apple M4 Pro CPU it generates text **1.3-1.7x faster than llama.cpp** on SmolLM2-135M
+and 1.1-1.5x faster on SmolLM2-1.7B (1, 6 and 8 threads, float32 weights), with
+**byte-identical output**.
 
 ```
 $ ./build/engine generate models/smollm2-135m "Once upon a time, in a small village by the sea," 40
@@ -36,6 +38,10 @@ Prefill = prompt processing, decode = generation, both in tokens per second.
   coprocessor) once a batch reaches 32 tokens, which makes its prefill about 3x faster than
   this engine's. "Same settings" rows run llama.cpp in 16-token batches, so they use its own
   CPU kernels. Decode is one token at a time and never uses Accelerate.
+- **SmolLM2-1.7B-Instruct** (6.85 GB): decode 25.3 tokens/s at 8 threads versus 22.2 for
+  llama.cpp, 9.95 versus 6.8 at 1 thread. Decode then reads about 170 GB/s, close to the
+  chip's 273 GB/s memory bandwidth, which narrows the gap. Prefill 58 tokens/s (llama.cpp
+  with Accelerate: 188-307).
 - Numbers vary by a few percent between runs; full tables, ranges and method in
   [`docs/benchmarks.md`](docs/benchmarks.md). Reproduce with `tools/bench_vs_llamacpp.sh`.
 
@@ -73,6 +79,7 @@ text ──► tokenizer ──► token ids ──► forward pass (30 layers) 
 | KV cache | Stores each layer's keys and values; prefill once, then one token per step | [kv-cache](docs/kv-cache.md) |
 | Threads and SIMD | Persistent thread pool (spin-then-sleep, lock-free chunk claiming); NEON fused multiply-add | [cpu-performance](docs/cpu-performance.md) |
 | Library API | `Engine` + `GenerateRequest`: streaming callback, stop strings that may span tokens, per-request KV cache; the CLI is a thin layer over it | [library-api](docs/library-api.md) |
+| Instruct model and chat | SmolLM2-1.7B-Instruct with its ChatML format; replies stop at `<|im_end|>` | [instruct-model](docs/instruct-model.md) |
 | Constrained output | Answer with exactly one of a list of strings: a token trie masks the logits at each step; matches Hugging Face's `prefix_allowed_tokens_fn` | [constrained-output](docs/constrained-output.md) |
 
 All heavy math goes through one small interface (`src/ops.h`), so faster or GPU versions can
@@ -85,9 +92,12 @@ Every optimization is held to the same output, never "close enough":
 - **Against PyTorch:** `engine verify` compares every logit and every layer's hidden state
   with Hugging Face Transformers. Largest logit difference on SmolLM2-135M: 5e-4 (tolerance
   1e-2); all 32 greedy tokens match on every test prompt.
-- **Tokenizer:** exactly the same token ids as Hugging Face `tokenizers` on 464 test texts
-  (every pre-tokenizer rule, 400 random strings mixing scripts, emoji and special tokens,
-  real source files).
+- **Tokenizer:** exactly the same token ids as Hugging Face `tokenizers` running SmolLM2's
+  original `tokenizer.json`, on 1,064 test texts (every pre-tokenizer rule, 400 random
+  strings mixing scripts, emoji and special tokens, 600 number-heavy strings, real source
+  files).
+- **SmolLM2-1.7B-Instruct:** largest logit difference from PyTorch 0.0012, 32/32 greedy
+  tokens; chat format identical to `apply_chat_template` on 12 conversations.
 - **Sampling:** the same surviving tokens and probabilities (within 2.3e-7) as Hugging
   Face's samplers on 140 random cases.
 - **Constrained output:** the same tokens and choice as Hugging Face's constrained greedy
@@ -95,7 +105,7 @@ Every optimization is held to the same output, never "close enough":
   valid choice.
 - **KV cache and threads:** cached output equals uncached; threaded output is bit-identical
   to single-threaded; ThreadSanitizer reports no data races.
-- **90 GoogleTest tests.** Each feature was also checked by breaking it on purpose and
+- **95 GoogleTest tests.** Each feature was also checked by breaking it on purpose and
   confirming a test fails ([`docs/testing.md`](docs/testing.md)).
 
 ## Quick start
@@ -121,6 +131,7 @@ ctest --test-dir build             # add -LE slow to skip the real-model test
 ./build/engine generate models/smollm2-135m "Once upon a time" 60 --temp 0.8 --top-p 0.9
 ./build/engine generate models/smollm2-135m "The capital of France is" 60 --stop '\n\n'
 ./build/engine generate models/smollm2-135m "Player action:" --choice " fold" --choice " call" --choice " raise 6"
+./build/engine generate models/smollm2-1.7b-instruct "What is a KV cache?" 80 --chat   # after exporting it
 ./build/engine tokenize models/smollm2-135m/tokenizer.bin "Hello, world!"
 ./build/engine verify models/smollm2-135m/model.bin models/smollm2-135m/reference.bin
 ./build/engine bench models/smollm2-135m --prompt 64 --gen 64 --compare
@@ -130,15 +141,14 @@ Threads default to the number of performance cores; override with `--threads N`.
 
 ## Limitations
 
-- Float32 weights only, CPU only. Tested on SmolLM2-135M; the engine reads all sizes from
-  the file, so other Llama-architecture models with a byte-level BPE tokenizer should work,
-  but have not been tested.
+- Float32 weights only, CPU only. Tested on SmolLM2-135M and SmolLM2-1.7B-Instruct; the
+  engine reads all sizes from the file, so other Llama-architecture models with a byte-level
+  BPE tokenizer should work, but have not been tested. The chat format is SmolLM2's.
 - SIMD is ARM NEON; other CPUs use a scalar fallback.
 - One sequence at a time: requests from several threads are queued, not batched.
 
 ## Next
 
-- **SmolLM2-1.7B-Instruct** with its chat format, verified against PyTorch.
 - **CUDA** versions of the hot operations (float16 weights), verified against the CPU.
 - Later: batching, an HTTP server with continuous batching, int8 quantization.
 
@@ -146,10 +156,11 @@ Threads default to the number of performance cores; override with `--threads N`.
 
 | Path | What |
 |---|---|
-| `src/` | The engine: `engine` (public API), `constraint`, `weights`, `model`, `ops`, `thread_pool`, `tokenizer`, `unicode`, `sampler`, `verify`, `main` |
+| `src/` | The engine: `engine` (public API), `chat`, `constraint`, `weights`, `model`, `ops`, `thread_pool`, `tokenizer`, `unicode`, `sampler`, `verify`, `main` |
 | `tests/` | GoogleTest suites and fixtures (a tiny random model, the SmolLM2 tokenizer with test cases) |
 | `tools/export_weights.py` | Hugging Face model to `model.bin`, `reference.bin`, `tokenizer.bin` |
 | `tools/export_tokenizer.py` | `tokenizer.json` to `tokenizer.bin`, plus tokenizer test cases |
+| `tools/make_chat_cases.py` | Chat-format test cases from `apply_chat_template` |
 | `tools/make_constraint_reference.py` | Hugging Face constrained-generation references for the tests |
 | `tools/bench_vs_llamacpp.sh` | Benchmark against llama.cpp under matching settings |
 | `tools/make_test_fixture.py`, `tools/gen_unicode_tables.py` | Regenerate the tiny test model and the Unicode tables |

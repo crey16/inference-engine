@@ -128,3 +128,19 @@ SNAP=$(python -c "from huggingface_hub import snapshot_download as s; print(s('H
 PYTHONPATH=/tmp/llama.cpp/gguf-py:/tmp/pylib python /tmp/llama.cpp/convert_hf_to_gguf.py "$SNAP" \
     --outtype f32 --outfile models/gguf/smollm2-135m-f32.gguf
 ```
+
+## 2026-12-23: SmolLM2-1.7B-Instruct (CPU, against llama.cpp)
+Same machine, llama.cpp build and settings as above; float32 GGUF made from the Hugging Face
+model with `convert_hf_to_gguf.py --outtype f32`. Greedy output identical to llama.cpp on the
+three reference prompts (24 tokens). Machine load average 8 to 17 (busy).
+Reproduce: `tools/bench_vs_llamacpp.sh 8 models/gguf/smollm2-1.7b-instruct-f32.gguf models/smollm2-1.7b-instruct`.
+
+| Threads | This engine prefill | This engine decode | llama.cpp prefill (plain CPU) | llama.cpp prefill (Accelerate) | llama.cpp decode |
+|---|---|---|---|---|---|
+| 1 | 11.1 | 9.95 | 7.7 | 270 | 6.8 |
+| 6 | 49.0 | 24.7 | 38.3 | 307 | 22.3 |
+| 8 | 58.1 | 25.3 | 40.3 | 188 | 22.2 |
+
+Decode 1.1-1.5x llama.cpp; at 25 tokens/s the engine reads about 170 GB/s of weights
+(63% of 273 GB/s peak), so decode is close to the memory-bandwidth limit for float32.
+Time to first token for 64 prompt tokens: 1.1 s at 8 threads.

@@ -32,7 +32,7 @@ Tensor table entry:
 |---|---|
 | name_len | u32 |
 | name | name_len bytes, UTF-8 |
-| dtype | u32 (0 = float32, 1 = int32, 2 = float16, 3 = Q8_0: blocks of a float16 scale + 32 int8, see `docs/int8.md`) |
+| dtype | u32 (0 = float32, 1 = int32, 2 = float16, 3 = Q8_0: blocks of a float16 scale + 32 int8, see `docs/int8.md`; 4 = Q4_0: blocks of a float16 scale + 16 bytes of packed 4-bit values, see `docs/int4.md`) |
 | ndim | u32 |
 | dims | ndim x u64 |
 | offset | u64, from the start of the file |

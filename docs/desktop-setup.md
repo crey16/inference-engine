@@ -1,0 +1,57 @@
+# Setting up the CUDA desktop (RTX 3070)
+
+Goal: build and test the engine on the desktop with the same commands as on the Mac, plus
+CUDA. Recommended: **Ubuntu inside WSL2** on Windows. It is real Linux, so CMake, the tests and
+the Python tools work unchanged, and WSL2 passes the GPU through to Linux.
+
+## 1. Windows side
+1. Update Windows 11 (WSL2 GPU support needs a recent build).
+2. Install the latest **NVIDIA Game Ready or Studio driver for Windows**. This driver also
+   serves WSL2. Do **not** install an NVIDIA Linux driver inside WSL later.
+3. In PowerShell (as administrator): `wsl --install -d Ubuntu-24.04`, reboot, create the
+   Linux user.
+4. Optional: VS Code with the "WSL" extension, then `code .` from inside WSL.
+
+## 2. Inside WSL (Ubuntu)
+```sh
+nvidia-smi                       # must list the RTX 3070; if not, fix the Windows driver first
+sudo apt update && sudo apt install -y build-essential cmake git python3-venv
+```
+Install the CUDA toolkit made for WSL: NVIDIA's "CUDA Toolkit" download page, choose
+Linux > x86_64 > WSL-Ubuntu > 2.0 > deb (network), and run the commands it shows (they install
+`cuda-toolkit-12-x`, which contains no driver). Then:
+```sh
+echo 'export PATH=/usr/local/cuda/bin:$PATH' >> ~/.bashrc && source ~/.bashrc
+nvcc --version                   # the compiler
+```
+
+## 3. The project
+```sh
+git clone https://github.com/crey16/inference-engine && cd inference-engine && git checkout dev
+cmake -S . -B build && cmake --build build -j && ctest --test-dir build -LE slow
+```
+This first build is CPU-only; it checks the x86 path (scalar `dot`, never tested before).
+Then the models (downloads again, about 3.7 GB; or copy `models/` over from the Mac):
+```sh
+python3 -m venv .venv && source .venv/bin/activate && pip install -r tools/requirements.txt
+python tools/export_weights.py --model HuggingFaceTB/SmolLM2-135M --out models/smollm2-135m
+python tools/convert_model.py --in models/smollm2-135m --out models/smollm2-135m-f16
+```
+(The same two lines with `HuggingFaceTB/SmolLM2-1.7B-Instruct` for the large model.) Then
+`ctest --test-dir build` (all tests) and `engine verify` should pass as on the Mac.
+
+## 4. Useful facts
+- RTX 3070: Ampere, compute capability **8.6** (`CMAKE_CUDA_ARCHITECTURES=86`), 8 GB GDDR6,
+  about **448 GB/s** memory bandwidth, 46 streaming multiprocessors.
+- Decode ceiling for 1.7B in float16: 448 / 3.42 = about 130 tokens/s, if every byte is read
+  once per token at full bandwidth.
+- Profilers: Nsight Systems (`nsys`, timeline) and Nsight Compute (`ncu`, per kernel). Under
+  WSL, `ncu` may need GPU performance counters enabled in the NVIDIA Control Panel on Windows.
+- llama.cpp with CUDA for comparison: build it from source with `-DGGML_CUDA=ON` (the
+  Homebrew package is Mac-only).
+
+## Checklist for the first session
+- [ ] `nvidia-smi` and `nvcc --version` work in WSL
+- [ ] CPU build and fast tests pass on x86
+- [ ] models exported; `engine verify` passes
+- [ ] start `docs/cuda-plan.md`, step 1

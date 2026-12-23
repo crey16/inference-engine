@@ -76,7 +76,12 @@ Sequence::Sequence(const Engine& engine, GenerateRequest request)
     if (n_prompt + max_steps_ > cfg.max_position_embeddings)
         throw std::runtime_error("prompt plus max_tokens is longer than the model supports");
     cache_ = KVCache(cfg, n_prompt + max_steps_);
-    pending_ = result_.prompt_ids;
+    size_t reused = 0;
+    if (PrefixCache* pc = engine_.prefix_cache())  // keep at least one token to compute
+        reused = pc->restore(result_.prompt_ids, n_prompt - 1, cache_);
+    result_.cached_prompt_tokens = reused;
+    pending_.assign(result_.prompt_ids.begin() + static_cast<std::ptrdiff_t>(reused),
+                    result_.prompt_ids.end());
     start_time_now();
     if (max_steps_ == 0) finish(FinishReason::Length);
 }
@@ -112,6 +117,8 @@ void Sequence::accept(const float* scores, size_t n_vocab) {
         if (constraint_->at_choice_end()) masked_[static_cast<size_t>(eos)] = scores[eos];
         scores = masked_.data();
     }
+    if (steps_ == 0)  // the cache now holds the whole prompt
+        if (PrefixCache* pc = engine_.prefix_cache()) pc->store(result_.prompt_ids, cache_);
     const int32_t id = sampler_.sample(scores, n_vocab);
     if (steps_ == 0) first_token_ = now_seconds();
     ++steps_;
@@ -172,6 +179,73 @@ GenerateResult Sequence::take_result() {
     result_.prefill_seconds = first_token_ - start_;
     result_.decode_seconds = end - first_token_;
     return std::move(result_);
+}
+
+namespace {
+size_t common_prefix(const std::vector<int32_t>& a, const std::vector<int32_t>& b) {
+    size_t n = 0;
+    while (n < a.size() && n < b.size() && a[n] == b[n]) ++n;
+    return n;
+}
+}  // namespace
+
+size_t PrefixCache::restore(const std::vector<int32_t>& ids, size_t max_len, KVCache& cache) {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    Entry* best = nullptr;
+    size_t best_len = 0;
+    for (Entry& e : entries_) {
+        const size_t n = std::min(common_prefix(e.ids, ids), max_len);
+        if (n > best_len) {
+            best = &e;
+            best_len = n;
+        }
+    }
+    if (!best) return 0;
+    best->last_used = ++clock_;
+    cache.copy_prefix(best->kv, best_len);
+    return best_len;
+}
+
+void PrefixCache::store(const std::vector<int32_t>& ids, const KVCache& cache) {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    // Already covered: a stored prompt starts with all of these tokens.
+    for (Entry& e : entries_)
+        if (common_prefix(e.ids, ids) == ids.size()) {
+            e.last_used = ++clock_;
+            return;
+        }
+    KVCache kv = cache.prefix(ids.size());
+    if (kv.bytes() > max_bytes_) return;
+    // Entries that are a start of this prompt are now covered by it.
+    for (size_t i = entries_.size(); i-- > 0;)
+        if (common_prefix(entries_[i].ids, ids) == entries_[i].ids.size()) {
+            bytes_ -= entries_[i].kv.bytes();
+            entries_.erase(entries_.begin() + static_cast<std::ptrdiff_t>(i));
+        }
+    bytes_ += kv.bytes();
+    entries_.push_back(Entry{ids, std::move(kv), ++clock_});
+    while (bytes_ > max_bytes_) {  // drop the least recently used
+        size_t oldest = 0;
+        for (size_t i = 1; i < entries_.size(); ++i)
+            if (entries_[i].last_used < entries_[oldest].last_used) oldest = i;
+        bytes_ -= entries_[oldest].kv.bytes();
+        entries_.erase(entries_.begin() + static_cast<std::ptrdiff_t>(oldest));
+    }
+}
+
+size_t PrefixCache::bytes() const {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    return bytes_;
+}
+
+size_t PrefixCache::entries() const {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    return entries_.size();
+}
+
+void Engine::enable_prefix_cache(size_t max_bytes) {
+    if (max_bytes == 0) prefix_cache_.reset();
+    else prefix_cache_ = std::make_unique<PrefixCache>(max_bytes);
 }
 
 void Engine::step(const std::vector<Sequence*>& seqs) const {

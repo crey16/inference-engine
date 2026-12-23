@@ -279,3 +279,76 @@ TEST(SchedulerTest, StoppingFailsUnfinishedRequests) {
     }
     EXPECT_GE(failed, 4u);  // at most the first could have finished
 }
+
+// ---- Prefix cache ----
+
+namespace {
+std::vector<GenerateRequest> shared_prefix_requests() {
+    const std::vector<int32_t> base = tokens(12, 5);
+    std::vector<GenerateRequest> reqs;
+    auto add = [&](std::vector<int32_t> ids, float temperature, uint64_t seed) {
+        GenerateRequest r;
+        r.prompt_ids = std::move(ids);
+        r.max_tokens = 12;
+        r.stop_at_eos = false;
+        r.sampling.temperature = temperature;
+        r.sampling.seed = seed;
+        reqs.push_back(r);
+    };
+    add(base, 0.0f, 0);                    // stored
+    std::vector<int32_t> longer = base;    // starts with all of base
+    longer.insert(longer.end(), {50, 60, 70});
+    add(longer, 0.9f, 4);
+    add(base, 0.8f, 9);                    // identical prompt
+    std::vector<int32_t> fork(base.begin(), base.begin() + 6);  // shares 6 tokens
+    fork.insert(fork.end(), {90, 91});
+    add(fork, 0.0f, 0);
+    add({299, 298, 297}, 0.0f, 0);         // shares nothing
+    return reqs;
+}
+}  // namespace
+
+// Reusing cached prefixes changes nothing but the time.
+TEST(PrefixCacheTest, ResultsIdenticalToNoCache) {
+    Engine cached(test::kTinyModel, test::kTokenizer);
+    cached.enable_prefix_cache(64u << 20);
+    const std::vector<GenerateRequest> reqs = shared_prefix_requests();
+    const std::vector<size_t> expected_reuse = {0, 12, 11, 6, 0};
+    for (size_t i = 0; i < reqs.size(); ++i) {
+        const GenerateResult with = cached.generate(reqs[i]);
+        expect_same(with, tiny_engine().generate(reqs[i]), "request " + std::to_string(i));
+        EXPECT_EQ(with.cached_prompt_tokens, expected_reuse[i]) << i;
+    }
+    // Batches and the scheduler use it too, with the same results.
+    const std::vector<GenerateResult> batch = cached.generate_batch(reqs);
+    Scheduler scheduler(cached, 2);
+    std::vector<std::future<GenerateResult>> futures;
+    for (const GenerateRequest& r : reqs) futures.push_back(scheduler.submit(r));
+    for (size_t i = 0; i < reqs.size(); ++i) {
+        const GenerateResult solo_result = tiny_engine().generate(reqs[i]);
+        expect_same(batch[i], solo_result, "batched " + std::to_string(i));
+        expect_same(futures[i].get(), solo_result, "scheduled " + std::to_string(i));
+    }
+}
+
+TEST(PrefixCacheTest, StaysWithinItsMemoryLimit) {
+    Engine cached(test::kTinyModel, test::kTokenizer);
+    // Room for about 40 positions of the tiny model.
+    const size_t per_token = KVCache(cached.model().config(), 1).bytes();
+    cached.enable_prefix_cache(40 * per_token);
+    for (int32_t p = 0; p < 6; ++p) {
+        GenerateRequest r;
+        r.prompt_ids = tokens(15, 100 + p);  // unrelated prompts of 15 tokens
+        r.max_tokens = 2;
+        cached.generate(r);
+        EXPECT_LE(cached.prefix_cache()->bytes(), 40 * per_token);
+    }
+    EXPECT_EQ(cached.prefix_cache()->entries(), 2u);  // 2 x 15 fit, 3 x 15 do not
+    // A prompt that starts with a stored one replaces it instead of adding.
+    GenerateRequest longer;
+    longer.prompt_ids = tokens(15, 105);
+    longer.prompt_ids.push_back(7);
+    longer.max_tokens = 2;
+    EXPECT_EQ(cached.generate(longer).cached_prompt_tokens, 15u);
+    EXPECT_EQ(cached.prefix_cache()->entries(), 2u);
+}

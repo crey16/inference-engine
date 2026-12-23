@@ -55,11 +55,45 @@ struct GenerateResult {
     std::vector<int32_t> ids;           // generated token ids (end-of-text not included)
     FinishReason finish = FinishReason::Length;
     int choice = -1;                    // index of the chosen choice (constrained output), else -1
+    size_t cached_prompt_tokens = 0;    // prompt tokens reused from the prefix cache
     double prefill_seconds = 0.0;       // prompt processing, up to the first chosen token
     double decode_seconds = 0.0;        // everything after that
 };
 
 class Engine;
+
+// REVIEW(prefix-cache): Keys and values of recent prompts, so a new prompt
+// that starts the same way (same system message, same instructions) reuses
+// them instead of recomputing. A position's keys and values depend only on
+// the tokens up to it, and feeding a prompt in pieces gives bit-identical
+// results, so reusing a prefix changes nothing but the time. Bounded by
+// bytes; the least recently used entries are dropped first. Thread-safe.
+class PrefixCache {
+public:
+    explicit PrefixCache(size_t max_bytes) : max_bytes_(max_bytes) {}
+
+    // Finds the stored prompt sharing the longest start with `ids` (at most
+    // `max_len` tokens), copies those positions into `cache` and returns how
+    // many; 0 if nothing matches.
+    size_t restore(const std::vector<int32_t>& ids, size_t max_len, KVCache& cache);
+    // Stores the first ids.size() positions of `cache` as the keys and values of `ids`.
+    void store(const std::vector<int32_t>& ids, const KVCache& cache);
+
+    size_t bytes() const;
+    size_t entries() const;
+
+private:
+    struct Entry {
+        std::vector<int32_t> ids;
+        KVCache kv;
+        uint64_t last_used;
+    };
+    mutable std::mutex mutex_;
+    std::vector<Entry> entries_;
+    size_t bytes_ = 0;
+    size_t max_bytes_;
+    uint64_t clock_ = 0;
+};
 
 // REVIEW(sequence-state): One request in progress. Everything that belongs to
 // a single request (its token ids, KV cache, sampler, constraint, text and
@@ -131,6 +165,11 @@ public:
     // each accepts its next token. Used by generate_batch and the Scheduler.
     void step(const std::vector<Sequence*>& seqs) const;
 
+    // Turns on the prefix cache with this memory limit (0 turns it off).
+    // Call before generating, not while requests run.
+    void enable_prefix_cache(size_t max_bytes);
+    PrefixCache* prefix_cache() const { return prefix_cache_.get(); }
+
     const Model& model() const { return model_; }
     const Tokenizer& tokenizer() const { return tokenizer_; }
 
@@ -138,7 +177,8 @@ private:
     WeightFile weights_;   // must be declared before model_: the model points into it
     Model model_;
     Tokenizer tokenizer_;
-    mutable std::mutex run_mutex_;  // one generate() at a time (see above)
+    mutable std::mutex run_mutex_;  // one forward pass at a time (see above)
+    std::unique_ptr<PrefixCache> prefix_cache_;
 };
 
 }  // namespace engine

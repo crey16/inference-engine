@@ -30,9 +30,17 @@ public:
     size_t capacity() const { return capacity_; }
     void clear() { len_ = 0; }
 
+    // Replaces this cache's contents with the first n positions of `src`
+    // (same model; n must fit). Used by the prefix cache.
+    void copy_prefix(const KVCache& src, size_t n);
+    // A new cache holding exactly the first n positions of this one.
+    KVCache prefix(size_t n) const;
+    size_t bytes() const;  // memory held (all positions, keys and values)
+
 private:
     friend class Model;
-    size_t capacity_;
+    KVCache() = default;  // empty; only for prefix()
+    size_t capacity_ = 0;
     size_t len_ = 0;
     std::vector<Matrix> k_;  // per layer: [capacity, kv_dim], rows are positions
     std::vector<Matrix> v_;

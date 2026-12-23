@@ -44,6 +44,38 @@ KVCache::KVCache(const ModelConfig& config, size_t capacity) : capacity_(capacit
     }
 }
 
+void KVCache::copy_prefix(const KVCache& src, size_t n) {
+    if (n > src.len_ || n > capacity_ || src.k_.size() != k_.size() ||
+        (!k_.empty() && src.k_[0].cols != k_[0].cols))
+        throw std::runtime_error("copy_prefix: caches do not match");
+    for (size_t l = 0; l < k_.size(); ++l) {
+        const size_t count = n * k_[l].cols;
+        std::copy(src.k_[l].data.begin(), src.k_[l].data.begin() + static_cast<std::ptrdiff_t>(count),
+                  k_[l].data.begin());
+        std::copy(src.v_[l].data.begin(), src.v_[l].data.begin() + static_cast<std::ptrdiff_t>(count),
+                  v_[l].data.begin());
+    }
+    len_ = n;
+}
+
+KVCache KVCache::prefix(size_t n) const {
+    if (n > len_) throw std::runtime_error("prefix: longer than the cache");
+    KVCache out;
+    for (size_t l = 0; l < k_.size(); ++l) {
+        out.k_.emplace_back(n, k_[l].cols);
+        out.v_.emplace_back(n, v_[l].cols);
+    }
+    out.capacity_ = n;
+    out.copy_prefix(*this, n);
+    return out;
+}
+
+size_t KVCache::bytes() const {
+    size_t b = 0;
+    for (size_t l = 0; l < k_.size(); ++l) b += (k_[l].data.size() + v_[l].data.size()) * sizeof(float);
+    return b;
+}
+
 Model::Model(const WeightFile& file) : config_(file.config()) {
     const uint64_t H = config_.hidden_size;
     const uint64_t V = config_.vocab_size;

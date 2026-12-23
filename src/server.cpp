@@ -115,6 +115,7 @@ Json result_to_json(const GenerateResult& r) {
     o["choice"] = r.choice >= 0 ? Json(r.choice) : Json();
     o["prompt_tokens"] = Json(r.prompt_ids.size());
     o["generated_tokens"] = Json(r.ids.size());
+    o["cached_tokens"] = Json(r.cached_prompt_tokens);
     o["prefill_seconds"] = Json(r.prefill_seconds);
     o["decode_seconds"] = Json(r.decode_seconds);
     return Json(o);

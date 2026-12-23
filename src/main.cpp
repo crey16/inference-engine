@@ -244,6 +244,7 @@ extern "C" void on_signal(int) { g_stop = true; }
 static int serve_cmd(int argc, char** argv) {
     if (argc < 3) throw std::runtime_error("usage: engine serve <model dir> [options]");
     engine::ServerOptions opt;
+    size_t prefix_cache_mb = 512;
     for (int i = 3; i < argc; ++i) {
         const std::string a = argv[i];
         auto value = [&]() -> std::string {
@@ -254,6 +255,7 @@ static int serve_cmd(int argc, char** argv) {
         else if (a == "--port") opt.port = std::stoi(value());
         else if (a == "--max-batch") opt.max_batch = std::stoul(value());
         else if (a == "--max-waiting") opt.max_waiting = std::stoul(value());
+        else if (a == "--prefix-cache-mb") prefix_cache_mb = std::stoul(value());
         else if (a == "--threads") engine::set_num_threads(std::stoul(value()));
         else if (a == "--api-key-env") {
             const std::string name = value();
@@ -265,7 +267,8 @@ static int serve_cmd(int argc, char** argv) {
     if (opt.host != "127.0.0.1" && opt.api_key.empty())
         std::fprintf(stderr, "warning: listening on %s without an API key; anyone who can reach "
                              "this address can use the model (see --api-key-env)\n", opt.host.c_str());
-    const engine::Engine eng(argv[2]);
+    engine::Engine eng(argv[2]);
+    eng.enable_prefix_cache(prefix_cache_mb << 20);
     // Read every weight once so the first request does not pay for loading
     // the file from disk (measured: 2.6 s cold vs 0.56 s warm on 1.7B).
     {
@@ -462,7 +465,7 @@ int main(int argc, char** argv) {
                  "                    [--threads N]\n"
                  "       engine compare <model dir A> <model dir B> <text file> [--tokens N]\n"
                  "       engine serve <model dir> [--host IP] [--port N] [--max-batch B] [--max-waiting N]\n"
-                 "                    [--api-key-env VAR] [--threads N]\n"
+                 "                    [--prefix-cache-mb MB] [--api-key-env VAR] [--threads N]\n"
                  "  Threads default to the number of performance cores.\n");
     return 2;
 }

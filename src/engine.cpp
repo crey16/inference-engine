@@ -2,8 +2,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <limits>
+#include <optional>
 #include <stdexcept>
 
+#include "constraint.h"
 #include "unicode.h"
 
 namespace engine {
@@ -14,6 +17,7 @@ const char* to_string(FinishReason reason) {
         case FinishReason::EndOfText: return "end_of_text";
         case FinishReason::StopString: return "stop_string";
         case FinishReason::Cancelled: return "cancelled";
+        case FinishReason::Choice: return "choice";
     }
     return "unknown";
 }
@@ -40,13 +44,28 @@ GenerateResult Engine::generate(const GenerateRequest& req) const {
         if (s.empty()) throw std::runtime_error("stop strings must not be empty");
 
     const ModelConfig& cfg = model_.config();
-    const size_t n_prompt = result.prompt_ids.size();
-    if (n_prompt + req.max_tokens > cfg.max_position_embeddings)
-        throw std::runtime_error("prompt plus max_tokens is longer than the model supports");
     const int32_t eos = static_cast<int32_t>(cfg.eos_token_id);
 
+    std::optional<ChoiceConstraint> constraint;
+    if (!req.choice_ids.empty() || !req.choices.empty()) {
+        std::vector<std::vector<int32_t>> ids = req.choice_ids;
+        if (ids.empty())
+            for (const std::string& c : req.choices) ids.push_back(tokenizer_.encode(c));
+        for (const std::vector<int32_t>& c : ids)
+            for (int32_t id : c)
+                if (id < 0 || static_cast<uint32_t>(id) >= cfg.vocab_size || id == eos)
+                    throw std::runtime_error("a choice contains a token the model cannot produce");
+        constraint.emplace(ids);
+    }
+    const size_t max_steps = constraint ? constraint->longest() : req.max_tokens;
+
+    const size_t n_prompt = result.prompt_ids.size();
+    if (n_prompt + max_steps > cfg.max_position_embeddings)
+        throw std::runtime_error("prompt plus max_tokens is longer than the model supports");
+
     Sampler sampler(req.sampling);
-    KVCache cache(cfg, n_prompt + req.max_tokens);
+    KVCache cache(cfg, n_prompt + max_steps);
+    std::vector<float> masked;  // logits with forbidden tokens set to -infinity
 
     size_t longest_stop = 0;
     for (const std::string& s : req.stop) longest_stop = std::max(longest_stop, s.size());
@@ -67,10 +86,29 @@ GenerateResult Engine::generate(const GenerateRequest& req) const {
     auto first_token_time = start;
     Matrix logits = model_.forward(result.prompt_ids, cache, /*last_only=*/true);
 
-    for (size_t step = 0; step < req.max_tokens; ++step) {
-        const int32_t id = sampler.sample(logits.row(0), logits.cols);
+    for (size_t step = 0; step < max_steps; ++step) {
+        const float* scores = logits.row(0);
+        if (constraint) {
+            // REVIEW(logit-masking): Forbidden tokens get a logit of minus
+            // infinity, so after softmax their probability is exactly 0.
+            // Masking happens BEFORE temperature, top-k and top-p, as in
+            // Hugging Face: the model's preferences among the allowed tokens
+            // are kept, and sampling settings still apply to them. At the end
+            // of a choice that a longer choice continues, end-of-text is
+            // allowed too: the model decides whether to stop there.
+            masked.assign(logits.cols, -std::numeric_limits<float>::infinity());
+            for (int32_t a : constraint->allowed()) masked[static_cast<size_t>(a)] = scores[a];
+            if (constraint->at_choice_end()) masked[static_cast<size_t>(eos)] = scores[eos];
+            scores = masked.data();
+        }
+        const int32_t id = sampler.sample(scores, logits.cols);
         if (step == 0) first_token_time = Clock::now();
 
+        if (constraint && id == eos) {  // only allowed at the end of a choice
+            result.finish = FinishReason::Choice;
+            result.choice = constraint->matched_choice();
+            break;
+        }
         if (req.stop_at_eos && id == eos) {
             result.finish = FinishReason::EndOfText;
             break;
@@ -78,6 +116,7 @@ GenerateResult Engine::generate(const GenerateRequest& req) const {
         result.ids.push_back(id);
         const size_t before = text.size();
         text += tokenizer_.token_bytes(id);
+        if (constraint) constraint->advance(id);
 
         // REVIEW(stop-strings): A stop string can arrive split across tokens
         // ("\n" then "\n"), so after each token we search the new bytes plus
@@ -104,7 +143,13 @@ GenerateResult Engine::generate(const GenerateRequest& req) const {
             break;
         }
 
-        if (step + 1 < req.max_tokens) logits = model_.forward({id}, cache, /*last_only=*/true);
+        if (constraint && constraint->finished()) {
+            result.finish = FinishReason::Choice;
+            result.choice = constraint->matched_choice();
+            break;
+        }
+
+        if (step + 1 < max_steps) logits = model_.forward({id}, cache, /*last_only=*/true);
     }
 
     if (!cancelled) emit_until(text.size());  // whatever was held back

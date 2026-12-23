@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <fstream>
+#include <sstream>
 
 #include "engine.h"
 #include "model.h"
@@ -62,6 +64,49 @@ TEST(SmolLM2_135M, EngineApiMatchesPyTorchGreedy) {
     EXPECT_EQ(r.prompt_ids, eng.tokenizer().encode(req.prompt));
     EXPECT_EQ(streamed, r.text);
     EXPECT_FALSE(r.text.empty());
+}
+
+std::string from_hex(const std::string& hex) {
+    std::string out;
+    for (size_t i = 0; i + 1 < hex.size(); i += 2)
+        out.push_back(static_cast<char>(std::stoi(hex.substr(i, 2), nullptr, 16)));
+    return out;
+}
+
+// Constrained output on the real model, with text prompts and text choices
+// going through the C++ tokenizer, equals Hugging Face's constrained greedy
+// output (tools/make_constraint_reference.py).
+TEST(SmolLM2_135M, ConstrainedOutputMatchesHuggingFace) {
+    const std::string dir = test::source_path("models/smollm2-135m");
+    if (!std::filesystem::exists(dir + "/model.bin"))
+        GTEST_SKIP() << "models/smollm2-135m not exported; see tools/export_weights.py";
+    const Engine eng(dir);
+    std::ifstream in(test::source_path("tests/fixtures/smollm2-135m-constraint.tsv"));
+    ASSERT_TRUE(in);
+    std::string line;
+    size_t cases = 0;
+    while (std::getline(in, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        std::vector<std::string> f;
+        std::istringstream fields(line);
+        for (std::string part; std::getline(fields, part, '\t');) f.push_back(part);
+        ASSERT_EQ(f.size(), 4u);
+        GenerateRequest req;
+        req.prompt = from_hex(f[0]);
+        std::istringstream choices(f[1]);
+        for (std::string c; std::getline(choices, c, ',');) req.choices.push_back(from_hex(c));
+        std::vector<int32_t> expected;
+        std::istringstream ids(f[2]);
+        for (int32_t id; ids >> id;) expected.push_back(id);
+        const int index = std::stoi(f[3]);
+
+        const GenerateResult r = eng.generate(req);
+        EXPECT_EQ(r.ids, expected) << req.prompt;
+        EXPECT_EQ(r.choice, index) << req.prompt;
+        EXPECT_EQ(r.text, req.choices[static_cast<size_t>(index)]) << req.prompt;
+        ++cases;
+    }
+    EXPECT_EQ(cases, 10u);
 }
 
 }  // namespace

@@ -32,8 +32,18 @@ std::vector<Candidate> Sampler::distribution(const float* logits, size_t n) cons
     auto higher = [](const Candidate& a, const Candidate& b) {
         return a.prob != b.prob ? a.prob > b.prob : a.id < b.id;
     };
-    const size_t k = (config_.top_k == 0 || config_.top_k > n) ? n : config_.top_k;
+    size_t k = (config_.top_k == 0 || config_.top_k > n) ? n : config_.top_k;
     std::partial_sort(c.begin(), c.begin() + static_cast<std::ptrdiff_t>(k), c.end(), higher);
+    c.resize(k);
+
+    // REVIEW(masking): Constrained output (src/constraint.h) forbids tokens by
+    // setting their logit to minus infinity. They sort last; drop them so they
+    // can never be drawn, not even by the rounding fallback in sample().
+    // Hugging Face gives them probability exactly 0, which is the same thing.
+    size_t finite = k;
+    while (finite > 0 && std::isinf(c[finite - 1].prob) && c[finite - 1].prob < 0) --finite;
+    if (finite == 0) throw std::runtime_error("every token is masked out");
+    k = finite;
     c.resize(k);
 
     // REVIEW(temperature): softmax(logits / T). T < 1 widens the gaps between

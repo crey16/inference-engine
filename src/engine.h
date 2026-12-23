@@ -27,6 +27,13 @@ struct GenerateRequest {
     std::vector<std::string> stop;      // stop when any appears; it is not included in the text
     bool stop_at_eos = true;            // stop at the model's end-of-text token
 
+    // Constrained output: if non-empty, the output is exactly one of these
+    // strings (see src/constraint.h). max_tokens is then ignored: generation
+    // takes at most as many steps as the longest choice has tokens.
+    // A leading space belongs in the choice (" fold") if the model would write one.
+    std::vector<std::string> choices;
+    std::vector<std::vector<int32_t>> choice_ids;  // already-tokenized choices (takes precedence)
+
     // Called with each new piece of text as soon as it is safe to show: never
     // part of a multi-byte character, never part of a stop string. The pieces
     // concatenate to GenerateResult::text. Return false to stop early (then
@@ -34,7 +41,7 @@ struct GenerateRequest {
     std::function<bool(const std::string& piece)> on_text;
 };
 
-enum class FinishReason { Length, EndOfText, StopString, Cancelled };
+enum class FinishReason { Length, EndOfText, StopString, Cancelled, Choice };
 const char* to_string(FinishReason reason);
 
 struct GenerateResult {
@@ -42,6 +49,7 @@ struct GenerateResult {
     std::vector<int32_t> prompt_ids;
     std::vector<int32_t> ids;           // generated token ids (end-of-text not included)
     FinishReason finish = FinishReason::Length;
+    int choice = -1;                    // index of the chosen choice (constrained output), else -1
     double prefill_seconds = 0.0;       // prompt processing, up to the first chosen token
     double decode_seconds = 0.0;        // everything after that
 };

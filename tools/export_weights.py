@@ -77,6 +77,54 @@ def write_container(path: Path, config_bytes: bytes, tensors: dict) -> None:
             f.write(np.ascontiguousarray(arr).astype(arr.dtype.newbyteorder("<")).tobytes())
 
 
+def read_container(path: Path):
+    """Inverse of write_container: returns (config_bytes, {name: numpy array})."""
+    data = Path(path).read_bytes()
+    if data[:4] != MAGIC:
+        raise ValueError(f"{path}: not a model file")
+    pos = 8
+    (config_len,) = struct.unpack_from("<I", data, pos); pos += 4
+    config_bytes = data[pos:pos + config_len]; pos += config_len
+    (count,) = struct.unpack_from("<I", data, pos); pos += 4
+    tensors = {}
+    for _ in range(count):
+        (name_len,) = struct.unpack_from("<I", data, pos); pos += 4
+        name = data[pos:pos + name_len].decode("utf-8"); pos += name_len
+        dtype, ndim = struct.unpack_from("<II", data, pos); pos += 8
+        shape = struct.unpack_from(f"<{ndim}Q", data, pos); pos += 8 * ndim
+        offset, nbytes = struct.unpack_from("<QQ", data, pos); pos += 16
+        np_dtype = np.dtype("<f4") if dtype == DTYPE_F32 else np.dtype("<i4")
+        tensors[name] = np.frombuffer(data, np_dtype, nbytes // 4, offset).reshape(shape)
+    return config_bytes, tensors
+
+
+def load_model(path: Path):
+    """Load a model.bin back into a Hugging Face LlamaForCausalLM (float32).
+
+    Used to produce reference outputs for exactly the weights the C++ tests use,
+    independent of how (or with which library versions) the file was made."""
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    config_bytes, tensors = read_container(path)
+    (vocab, hidden, layers, heads, kv_heads, inter, max_pos, eps, theta, bos, eos,
+     tied) = struct.unpack("<7I2f3I", config_bytes)
+    cfg = LlamaConfig(
+        vocab_size=vocab, hidden_size=hidden, num_hidden_layers=layers,
+        num_attention_heads=heads, num_key_value_heads=kv_heads, intermediate_size=inter,
+        max_position_embeddings=max_pos, rms_norm_eps=eps, rope_theta=theta,
+        bos_token_id=bos, eos_token_id=eos, tie_word_embeddings=bool(tied),
+    )
+    model = LlamaForCausalLM(cfg).eval()
+    state = {k: torch.from_numpy(v.copy()) for k, v in tensors.items()}
+    missing, unexpected = model.load_state_dict(state, strict=False)
+    allowed_missing = {"lm_head.weight"} if tied else set()
+    if set(missing) - allowed_missing or unexpected:
+        raise ValueError(f"{path}: missing {missing}, unexpected {unexpected}")
+    if tied:
+        model.tie_weights()
+    return model
+
+
 def rope_settings(cfg):
     """Return (theta, type). The field moved between transformers versions."""
     params = getattr(cfg, "rope_parameters", None) or getattr(cfg, "rope_scaling", None) or {}

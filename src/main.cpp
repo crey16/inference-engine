@@ -9,7 +9,9 @@
 //                                              greedy unless --temp is above 0
 //   engine bench <model dir> [--prompt N] [--gen N] [--runs R] [--compare] [--threads N]
 //                                              time prefill and decode (--compare: also without the KV cache)
+#include <atomic>
 #include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <exception>
 #include <fstream>
@@ -27,6 +29,7 @@
 #endif
 
 #include "engine.h"
+#include "server.h"
 #include "model.h"
 #include "ops.h"
 #include "tokenizer.h"
@@ -232,6 +235,57 @@ static int generate_main(int argc, char** argv) {
 // other programs; (3) prefill and decode timed separately, because they are
 // limited by different things (arithmetic versus memory bandwidth);
 // (4) a steady clock, which never jumps when the system time changes.
+namespace {
+std::atomic<bool> g_stop{false};
+extern "C" void on_signal(int) { g_stop = true; }
+}  // namespace
+
+// The HTTP API (docs/server.md).
+static int serve_cmd(int argc, char** argv) {
+    if (argc < 3) throw std::runtime_error("usage: engine serve <model dir> [options]");
+    engine::ServerOptions opt;
+    for (int i = 3; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto value = [&]() -> std::string {
+            if (i + 1 >= argc) throw std::runtime_error(a + " needs a value");
+            return argv[++i];
+        };
+        if (a == "--host") opt.host = value();
+        else if (a == "--port") opt.port = std::stoi(value());
+        else if (a == "--max-batch") opt.max_batch = std::stoul(value());
+        else if (a == "--max-waiting") opt.max_waiting = std::stoul(value());
+        else if (a == "--threads") engine::set_num_threads(std::stoul(value()));
+        else if (a == "--api-key-env") {
+            const std::string name = value();
+            const char* key = std::getenv(name.c_str());
+            if (!key || !*key) throw std::runtime_error("environment variable " + name + " is not set");
+            opt.api_key = key;
+        } else throw std::runtime_error("unknown option " + a);
+    }
+    if (opt.host != "127.0.0.1" && opt.api_key.empty())
+        std::fprintf(stderr, "warning: listening on %s without an API key; anyone who can reach "
+                             "this address can use the model (see --api-key-env)\n", opt.host.c_str());
+    const engine::Engine eng(argv[2]);
+    // Read every weight once so the first request does not pay for loading
+    // the file from disk (measured: 2.6 s cold vs 0.56 s warm on 1.7B).
+    {
+        engine::GenerateRequest warm;
+        warm.prompt_ids = {static_cast<int32_t>(eng.model().config().bos_token_id)};
+        warm.max_tokens = 1;
+        eng.generate(warm);
+    }
+    engine::Server server(eng, opt);
+    std::signal(SIGINT, on_signal);
+    std::signal(SIGTERM, on_signal);
+    std::signal(SIGPIPE, SIG_IGN);  // a vanished client must not kill the server
+    std::fprintf(stderr, "serving %s on http://%s:%d (max batch %zu, %zu threads%s); Ctrl-C stops\n",
+                 argv[2], opt.host.c_str(), server.port(), opt.max_batch, engine::num_threads(),
+                 opt.api_key.empty() ? "" : ", API key required");
+    server.run(g_stop);
+    std::fprintf(stderr, "stopped\n");
+    return 0;
+}
+
 // Two versions of one model (e.g. float32 and Q8_0) on the same text.
 static int compare_cmd(int argc, char** argv) {
     if (argc < 5)
@@ -391,6 +445,7 @@ int main(int argc, char** argv) {
         if (cmd == "generate") return generate_main(argc, argv);
         if (cmd == "bench") return bench_cmd(argc, argv);
         if (cmd == "compare") return compare_cmd(argc, argv);
+        if (cmd == "serve") return serve_cmd(argc, argv);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "error: %s\n", e.what());
         return 1;
@@ -406,6 +461,8 @@ int main(int argc, char** argv) {
                  "       engine bench <model dir> [--prompt N] [--gen N] [--runs R] [--compare] [--batch B]\n"
                  "                    [--threads N]\n"
                  "       engine compare <model dir A> <model dir B> <text file> [--tokens N]\n"
+                 "       engine serve <model dir> [--host IP] [--port N] [--max-batch B] [--max-waiting N]\n"
+                 "                    [--api-key-env VAR] [--threads N]\n"
                  "  Threads default to the number of performance cores.\n");
     return 2;
 }

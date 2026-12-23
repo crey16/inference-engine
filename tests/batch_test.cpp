@@ -215,6 +215,10 @@ TEST(SchedulerTest, ConcurrentSubmissionsGiveSoloResults) {
         for (std::thread& t : clients) t.join();
         for (size_t k = 0; k < futures.size(); ++k)
             expect_same(futures[k].get(), solo[k % reqs.size()], "request " + std::to_string(k));
+        // Once everything is handed back, nothing is counted as waiting or running.
+        for (int i = 0; i < 100 && scheduler.load() != 0; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        EXPECT_EQ(scheduler.load(), 0u);
     }
     set_num_threads(1);
 }

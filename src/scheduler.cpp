@@ -60,6 +60,8 @@ void Scheduler::loop() {
             // A failed step (e.g. a callback threw) fails every running request.
             for (Job& job : running) job.promise.set_exception(std::current_exception());
             running.clear();
+            const std::lock_guard<std::mutex> lock(mutex_);
+            running_ = 0;
             continue;
         }
 
@@ -77,6 +79,8 @@ void Scheduler::loop() {
             }
         }
         running = std::move(still);
+        const std::lock_guard<std::mutex> lock(mutex_);
+        running_ = running.size();
     }
 
     // Stopping: fail whatever is left.

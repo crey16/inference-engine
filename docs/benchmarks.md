@@ -181,3 +181,9 @@ After the 2x2 tiled `linear` (`docs/cpu-performance.md`). One run of
 Prefill before this change (same settings, earlier runs): 135M 176 (1 thread) and 815
 (6 threads); 1.7B 11.1 (1), 49-53 (6), 58 (8). So prefill rose 1.4-1.8x on 135M and
 1.7-1.9x on 1.7B, with decode and output unchanged.
+
+## 2026-12-23: 8-bit weights (Q8_0) against llama.cpp Q8_0
+Full table and discussion in `docs/int8.md`. At 6 threads: 1.7B decode 76.2 tokens/s versus
+64.0 for llama.cpp, prefill 180 versus 401 (plain) / 416 (Accelerate); 135M decode 420 versus
+445, prefill 1530 versus 2611 / 3785. GGUFs made locally with
+`llama-quantize models/gguf/<model>-f32.gguf models/gguf/<model>-q8_0.gguf Q8_0`.

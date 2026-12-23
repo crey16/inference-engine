@@ -49,6 +49,10 @@ higher numbers for both engines, e.g. 258 versus 195 decode at 6 threads on 2026
 - **Float16 weights** (half the bytes, float32 math): decode 245 to 337 tokens/s on 135M and
   25.7 to 40.5 on 1.7B (6 threads), with the same greedy output. See
   [`docs/float16.md`](docs/float16.md).
+- **8-bit weights** (llama.cpp's Q8_0 format, integer dot products): 1.7B decode 76 tokens/s
+  at 6 threads (llama.cpp Q8_0: 64), prefill 180 (llama.cpp: 401-416). 135M: decode 420 versus
+  445. Perplexity +0.5% (1.7B) and +0.9% (135M) against float32, the same as PyTorch running
+  the same 8-bit function. See [`docs/int8.md`](docs/int8.md).
 - Numbers vary by a few percent between runs; full tables, ranges and method in
   [`docs/benchmarks.md`](docs/benchmarks.md). Reproduce with `tools/bench_vs_llamacpp.sh`.
 
@@ -115,9 +119,13 @@ Every optimization is held to the same output, never "close enough":
 - **Constrained output:** the same tokens and choice as Hugging Face's constrained greedy
   generation on 46 cases (tiny model and SmolLM2-135M); 1,000 sampled runs always give a
   valid choice.
+- **8-bit weights:** a tiny 8-bit model matches PyTorch to 1e-6. Real 8-bit models cannot be
+  compared logit by logit (rounding to 8 bits is a step function, so a 1e-7 difference can
+  flip a value to the next step), so they are checked against float32 on a text: KL
+  divergence, top-token agreement and perplexity agree with PyTorch's for the same function.
 - **KV cache and threads:** cached output equals uncached; threaded output is bit-identical
   to single-threaded; ThreadSanitizer reports no data races.
-- **103 GoogleTest tests.** Each feature was also checked by breaking it on purpose and
+- **116 GoogleTest tests.** Each feature was also checked by breaking it on purpose and
   confirming a test fails ([`docs/testing.md`](docs/testing.md)).
 
 ## Quick start
@@ -136,6 +144,8 @@ python tools/export_weights.py --model HuggingFaceTB/SmolLM2-135M --out models/s
 
 # Optional: float16 copy (half the size, faster decode; no download)
 python tools/convert_model.py --in models/smollm2-135m --out models/smollm2-135m-f16
+# Optional: 8-bit copy (Q8_0, a quarter of the size)
+python tools/convert_model.py --in models/smollm2-135m --out models/smollm2-135m-q8 --q8
 
 # Build and test
 cmake -S . -B build && cmake --build build
@@ -150,13 +160,14 @@ ctest --test-dir build             # add -LE slow to skip the real-model test
 ./build/engine tokenize models/smollm2-135m/tokenizer.bin "Hello, world!"
 ./build/engine verify models/smollm2-135m/model.bin models/smollm2-135m/reference.bin
 ./build/engine bench models/smollm2-135m --prompt 64 --gen 64 --compare
+./build/engine compare models/smollm2-135m models/smollm2-135m-q8 tests/fixtures/eval-text.txt
 ```
 
 Threads default to the number of performance cores; override with `--threads N`.
 
 ## Limitations
 
-- Float32 or float16 weights, CPU only. Tested on SmolLM2-135M and SmolLM2-1.7B-Instruct; the
+- Float32, float16 or 8-bit (Q8_0) weights, CPU only. Tested on SmolLM2-135M and SmolLM2-1.7B-Instruct; the
   engine reads all sizes from the file, so other Llama-architecture models with a byte-level
   BPE tokenizer should work, but have not been tested. The chat format is SmolLM2's.
 - SIMD is ARM NEON; other CPUs use a scalar fallback.
@@ -165,7 +176,7 @@ Threads default to the number of performance cores; override with `--threads N`.
 ## Next
 
 - **CUDA** versions of the hot operations (float16 weights), verified against the CPU.
-- Later: batching, an HTTP server with continuous batching, int8 quantization.
+- Later: batching, an HTTP server with continuous batching, 4-bit weights.
 
 ## Layout
 
@@ -175,7 +186,7 @@ Threads default to the number of performance cores; override with `--threads N`.
 | `tests/` | GoogleTest suites and fixtures (a tiny random model, the SmolLM2 tokenizer with test cases) |
 | `tools/export_weights.py` | Hugging Face model to `model.bin`, `reference.bin`, `tokenizer.bin` |
 | `tools/export_tokenizer.py` | `tokenizer.json` to `tokenizer.bin`, plus tokenizer test cases |
-| `tools/convert_model.py` | Float32 model directory to float16, with a new PyTorch reference |
+| `tools/convert_model.py` | Float32 model directory to float16 or Q8_0, with a new PyTorch reference |
 | `tools/make_chat_cases.py` | Chat-format test cases from `apply_chat_template` |
 | `tools/make_constraint_reference.py` | Hugging Face constrained-generation references for the tests |
 | `tools/bench_vs_llamacpp.sh` | Benchmark against llama.cpp under matching settings |

@@ -3,7 +3,7 @@
 //   engine verify <model.bin> <reference.bin>  compare our output with the reference
 //   engine tokenize <tokenizer.bin> <text>     show the token ids and pieces of a text
 //   engine generate <model dir> <prompt> [n] [--temp T] [--top-k K] [--top-p P] [--seed S]
-//                                              [--stop STR]... [--threads N]
+//                                              [--stop STR]... [--choice STR]... [--threads N]
 //                                              continue a prompt with n tokens (default 32);
 //                                              greedy unless --temp is above 0
 //   engine bench <model dir> [--prompt N] [--gen N] [--runs R] [--compare] [--threads N]
@@ -183,7 +183,7 @@ static std::string unescape(const std::string& s) {
 }
 
 // Parses: <model dir> <prompt> [n] [--temp T] [--top-k K] [--top-p P] [--seed S]
-//         [--stop STR]... [--threads N]
+//         [--stop STR]... [--choice STR]... [--threads N]
 static int generate_main(int argc, char** argv) {
     std::vector<std::string> positional;
     engine::GenerateRequest req;
@@ -199,6 +199,7 @@ static int generate_main(int argc, char** argv) {
         else if (a == "--top-p") req.sampling.top_p = std::stof(value());
         else if (a == "--seed") { req.sampling.seed = std::stoull(value()); seed_given = true; }
         else if (a == "--stop") req.stop.push_back(unescape(value()));
+        else if (a == "--choice") req.choices.push_back(unescape(value()));
         else if (a == "--threads") engine::set_num_threads(std::stoul(value()));
         else if (a.rfind("--", 0) == 0) throw std::runtime_error("unknown option " + a);
         else positional.push_back(a);
@@ -323,7 +324,7 @@ int main(int argc, char** argv) {
                  "       engine verify <model.bin> <reference.bin>\n"
                  "       engine tokenize <tokenizer.bin> <text>\n"
                  "       engine generate <model dir> <prompt> [n_tokens]\n"
-                 "                       [--temp T] [--top-k K] [--top-p P] [--seed S] [--stop STR]...\n"
+                 "                       [--temp T] [--top-k K] [--top-p P] [--seed S] [--stop STR]... [--choice STR]...\n"
                  "                       [--threads N]\n"
                  "       engine bench <model dir> [--prompt N] [--gen N] [--runs R] [--compare]\n"
                  "                    [--threads N]\n"

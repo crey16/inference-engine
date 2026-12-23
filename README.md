@@ -53,6 +53,8 @@ higher numbers for both engines, e.g. 258 versus 195 decode at 6 threads on 2026
   at 6 threads (llama.cpp Q8_0: 66), prefill 219 (llama.cpp: 389-442). 135M: decode 429 versus
   434. Perplexity +0.5% (1.7B) and +0.9% (135M) against float32, the same as PyTorch running
   the same 8-bit function. See [`docs/int8.md`](docs/int8.md).
+- **Batching** (several requests per forward pass, continuous batching): total decode on
+  1.7B Q8_0 rises from 87 to 179 tokens/s with 4 requests. See [`docs/batching.md`](docs/batching.md).
 - Numbers vary by a few percent between runs; full tables, ranges and method in
   [`docs/benchmarks.md`](docs/benchmarks.md). Reproduce with `tools/bench_vs_llamacpp.sh`.
 
@@ -125,7 +127,9 @@ Every optimization is held to the same output, never "close enough":
   divergence, top-token agreement and perplexity agree with PyTorch's for the same function.
 - **KV cache and threads:** cached output equals uncached; threaded output is bit-identical
   to single-threaded; ThreadSanitizer reports no data races.
-- **116 GoogleTest tests.** Each feature was also checked by breaking it on purpose and
+- **Batching:** several sequences in one forward pass give bit-identical results to running
+  each alone, for every weight format, and so do requests joining and leaving a running batch.
+- **125 GoogleTest tests.** Each feature was also checked by breaking it on purpose and
   confirming a test fails ([`docs/testing.md`](docs/testing.md)).
 
 ## Quick start
@@ -171,18 +175,19 @@ Threads default to the number of performance cores; override with `--threads N`.
   engine reads all sizes from the file, so other Llama-architecture models with a byte-level
   BPE tokenizer should work, but have not been tested. The chat format is SmolLM2's.
 - SIMD is ARM NEON; other CPUs use a scalar fallback.
-- One sequence at a time: requests from several threads are queued, not batched.
+- Batching shares one CPU: total throughput rises about 2x by 4 requests, then is limited by
+  the matrix kernels' arithmetic speed.
 
 ## Next
 
 - **CUDA** versions of the hot operations (float16 weights), verified against the CPU.
-- Later: batching, an HTTP server with continuous batching, 4-bit weights.
+- Later: an HTTP server on the continuous-batching scheduler, 4-bit weights.
 
 ## Layout
 
 | Path | What |
 |---|---|
-| `src/` | The engine: `engine` (public API), `chat`, `constraint`, `weights`, `model`, `ops`, `thread_pool`, `tokenizer`, `unicode`, `sampler`, `verify`, `main` |
+| `src/` | The engine: `engine` (public API), `scheduler` (continuous batching), `chat`, `constraint`, `weights`, `model`, `ops`, `thread_pool`, `tokenizer`, `unicode`, `sampler`, `verify`, `main` |
 | `tests/` | GoogleTest suites and fixtures (a tiny random model, the SmolLM2 tokenizer with test cases) |
 | `tools/export_weights.py` | Hugging Face model to `model.bin`, `reference.bin`, `tokenizer.bin` |
 | `tools/export_tokenizer.py` | `tokenizer.json` to `tokenizer.bin`, plus tokenizer test cases |

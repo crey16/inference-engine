@@ -144,3 +144,23 @@ Reproduce: `tools/bench_vs_llamacpp.sh 8 models/gguf/smollm2-1.7b-instruct-f32.g
 Decode 1.1-1.5x llama.cpp; at 25 tokens/s the engine reads about 170 GB/s of weights
 (63% of 273 GB/s peak), so decode is close to the memory-bandwidth limit for float32.
 Time to first token for 64 prompt tokens: 1.1 s at 8 threads.
+
+## 2026-12-23: float16 weights
+Engine with float16 weight matrices (`tools/convert_model.py`), 6 threads, load average 4-5:
+
+| Model | Float32 prefill / decode | Float16 prefill / decode |
+|---|---|---|
+| SmolLM2-135M | 765 / 245 | 875 / 337 |
+| SmolLM2-1.7B-Instruct | 53.3 / 25.7 | 55.2 / 40.5 |
+
+Against llama.cpp with float16 GGUFs (`convert_hf_to_gguf.py --outtype f16`; float32 KV
+cache in both), load 6-11:
+
+| Model | Threads | This engine prefill / decode | llama.cpp prefill plain / Accelerate | llama.cpp decode |
+|---|---|---|---|---|
+| 1.7B-Instruct | 6 | 48.4 / 35.0 | 19.3 / 124 | 15.9 |
+| 1.7B-Instruct | 1 | 11.1 / 10.2 | 4.1 / 56.3 | 3.7 |
+| 135M | 6 | 812 / 310 | 255 / 1005 | 136 |
+
+llama.cpp's float16 CPU path is slower than its float32 one here; quantized formats are its
+real CPU path, so these rows are not a headline. See `docs/float16.md`.

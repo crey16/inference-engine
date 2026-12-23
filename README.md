@@ -42,6 +42,9 @@ Prefill = prompt processing, decode = generation, both in tokens per second.
   llama.cpp, 9.95 versus 6.8 at 1 thread. Decode then reads about 170 GB/s, close to the
   chip's 273 GB/s memory bandwidth, which narrows the gap. Prefill 58 tokens/s (llama.cpp
   with Accelerate: 188-307).
+- **Float16 weights** (half the bytes, float32 math): decode 245 to 337 tokens/s on 135M and
+  25.7 to 40.5 on 1.7B (6 threads), with the same greedy output. See
+  [`docs/float16.md`](docs/float16.md).
 - Numbers vary by a few percent between runs; full tables, ranges and method in
   [`docs/benchmarks.md`](docs/benchmarks.md). Reproduce with `tools/bench_vs_llamacpp.sh`.
 
@@ -80,6 +83,7 @@ text ──► tokenizer ──► token ids ──► forward pass (30 layers) 
 | Threads and SIMD | Persistent thread pool (spin-then-sleep, lock-free chunk claiming); NEON fused multiply-add | [cpu-performance](docs/cpu-performance.md) |
 | Library API | `Engine` + `GenerateRequest`: streaming callback, stop strings that may span tokens, per-request KV cache; the CLI is a thin layer over it | [library-api](docs/library-api.md) |
 | Instruct model and chat | SmolLM2-1.7B-Instruct with its ChatML format; replies stop at `<|im_end|>` | [instruct-model](docs/instruct-model.md) |
+| Float16 weights | Weight matrices stored as half precision, widened to float32 with NEON as they are read; converter verifies against PyTorch | [float16](docs/float16.md) |
 | Constrained output | Answer with exactly one of a list of strings: a token trie masks the logits at each step; matches Hugging Face's `prefix_allowed_tokens_fn` | [constrained-output](docs/constrained-output.md) |
 
 All heavy math goes through one small interface (`src/ops.h`), so faster or GPU versions can
@@ -105,7 +109,7 @@ Every optimization is held to the same output, never "close enough":
   valid choice.
 - **KV cache and threads:** cached output equals uncached; threaded output is bit-identical
   to single-threaded; ThreadSanitizer reports no data races.
-- **95 GoogleTest tests.** Each feature was also checked by breaking it on purpose and
+- **103 GoogleTest tests.** Each feature was also checked by breaking it on purpose and
   confirming a test fails ([`docs/testing.md`](docs/testing.md)).
 
 ## Quick start
@@ -121,6 +125,9 @@ pip install -r tools/requirements.txt
 
 # Export SmolLM2-135M (downloads about 270 MB) into models/smollm2-135m/
 python tools/export_weights.py --model HuggingFaceTB/SmolLM2-135M --out models/smollm2-135m
+
+# Optional: float16 copy (half the size, faster decode; no download)
+python tools/convert_model.py --in models/smollm2-135m --out models/smollm2-135m-f16
 
 # Build and test
 cmake -S . -B build && cmake --build build
@@ -141,7 +148,7 @@ Threads default to the number of performance cores; override with `--threads N`.
 
 ## Limitations
 
-- Float32 weights only, CPU only. Tested on SmolLM2-135M and SmolLM2-1.7B-Instruct; the
+- Float32 or float16 weights, CPU only. Tested on SmolLM2-135M and SmolLM2-1.7B-Instruct; the
   engine reads all sizes from the file, so other Llama-architecture models with a byte-level
   BPE tokenizer should work, but have not been tested. The chat format is SmolLM2's.
 - SIMD is ARM NEON; other CPUs use a scalar fallback.
@@ -160,6 +167,7 @@ Threads default to the number of performance cores; override with `--threads N`.
 | `tests/` | GoogleTest suites and fixtures (a tiny random model, the SmolLM2 tokenizer with test cases) |
 | `tools/export_weights.py` | Hugging Face model to `model.bin`, `reference.bin`, `tokenizer.bin` |
 | `tools/export_tokenizer.py` | `tokenizer.json` to `tokenizer.bin`, plus tokenizer test cases |
+| `tools/convert_model.py` | Float32 model directory to float16, with a new PyTorch reference |
 | `tools/make_chat_cases.py` | Chat-format test cases from `apply_chat_template` |
 | `tools/make_constraint_reference.py` | Hugging Face constrained-generation references for the tests |
 | `tools/bench_vs_llamacpp.sh` | Benchmark against llama.cpp under matching settings |

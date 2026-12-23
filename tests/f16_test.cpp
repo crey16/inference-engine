@@ -139,3 +139,36 @@ TEST(TinyModelF16, MatchesPyTorchReference) {
     EXPECT_TRUE(report.passed(kLogitTolerance)) << format_report(report);
     EXPECT_LT(report.max_logit_diff, 1e-4f) << format_report(report);
 }
+
+// The tiled linear() gives every output exactly dot()'s result, for float32
+// and float16 weights, odd sizes (tile and chunk edges, input tails) and any
+// thread count. This is what keeps prefill and decode bit-identical.
+TEST(LinearTiles, EveryOutputEqualsDotExactly) {
+    std::mt19937 rng(11);
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+    for (size_t rows : {1u, 2u, 3u, 5u, 8u}) {
+        for (size_t in : {3u, 16u, 37u, 64u, 100u}) {
+            const size_t out = 7;
+            Matrix x(rows, in);
+            for (float& v : x.data) v = dist(rng);
+            std::vector<float> w32(out * in);
+            std::vector<uint16_t> w16(out * in);
+            for (size_t i = 0; i < w32.size(); ++i) {
+                w16[i] = float_to_half(dist(rng));
+                w32[i] = half_to_float(w16[i]);
+            }
+            for (size_t threads : {1u, 3u}) {
+                set_num_threads(threads);
+                const Matrix y32 = linear(x, WeightRef(w32.data()), out);
+                const Matrix y16 = linear(x, WeightRef(w16.data()), out);
+                for (size_t r = 0; r < rows; ++r)
+                    for (size_t j = 0; j < out; ++j) {
+                        const float expected = dot(x.row(r), w32.data() + j * in, in);
+                        ASSERT_EQ(y32.row(r)[j], expected) << rows << "x" << in << " r" << r << " j" << j;
+                        ASSERT_EQ(y16.row(r)[j], expected) << rows << "x" << in << " r" << r << " j" << j;
+                    }
+            }
+        }
+    }
+    set_num_threads(1);
+}

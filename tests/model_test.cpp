@@ -141,7 +141,9 @@ TEST_F(TinyModel, CacheInPiecesMatchesWholeSequence) {
             ASSERT_EQ(part.rows, end - start);
             for (size_t t = 0; t < part.rows; ++t, ++row)
                 for (size_t j = 0; j < part.cols; ++j)
-                    ASSERT_NEAR(part.row(t)[j], whole.row(row)[j], 1e-5f)
+                    // Exact: every output is summed in the same order whatever
+                    // the batch size (see REVIEW(same-order) in ops.cpp).
+                    ASSERT_EQ(part.row(t)[j], whole.row(row)[j])
                         << "chunk " << chunk << ", position " << row;
         }
         EXPECT_EQ(cache.size(), ids.size());

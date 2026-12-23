@@ -1,5 +1,6 @@
 #include "ops.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -61,21 +62,111 @@ float dot(const float* a, const float* b, size_t n) {
 // write the same memory, so no locks are needed inside the loop, and each
 // thread reads only its own slice of W. Splitting by row (token) instead
 // would give nothing to parallelize during decode, where there is one row.
+namespace {
+
+// Weight loaders for the tiled kernel: 4 consecutive weights as float32.
+inline float to_f32(float v) { return v; }
+inline float to_f32(uint16_t v) { return half_to_float(v); }
+#if defined(__ARM_NEON)
+inline float32x4_t load4(const float* p) { return vld1q_f32(p); }
+inline float32x4_t load4(const uint16_t* p) {
+    return vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(p)));
+}
+#endif
+
+// REVIEW(register-blocking): Computes an R x C tile of outputs at once:
+// y[r][c] = dot(x row r, W row c) for R tokens and C output features. Each
+// loaded token vector is used C times and each weight vector R times, so a
+// 2 x 2 tile needs half the loads per multiply-add of one dot product at a
+// time. Loads, not arithmetic, were the limit for prefill.
+//
+// REVIEW(same-order): Every output is summed in EXACTLY the order dot() uses:
+// four accumulators over steps of 16 inputs, then a 4-wide tail into the
+// first, then a fixed horizontal add, then the leftover inputs. So a token's
+// results are bit-identical whether computed alone (decode), in a tile
+// (prefill), or at a chunk edge with any thread count. (Decode needs those
+// four independent chains through ONE weight row: tiles that read several
+// rows side by side, or a single chain, measured slower, see
+// docs/cpu-performance.md.)
+template <typename WT, int R, int C>
+void tile(const float* const* xr, const WT* const* wr, size_t n, float* const* yr, size_t j) {
+    size_t k = 0;
+    float sum[R][C];
+#if defined(__ARM_NEON)
+    float32x4_t acc[R][C][4];
+    for (int r = 0; r < R; ++r)
+        for (int c = 0; c < C; ++c)
+            for (int a = 0; a < 4; ++a) acc[r][c][a] = vdupq_n_f32(0.0f);
+    for (; k + 16 <= n; k += 16) {
+        for (int a = 0; a < 4; ++a) {
+            const size_t off = k + 4 * static_cast<size_t>(a);
+            float32x4_t xv[R], wv[C];
+            for (int r = 0; r < R; ++r) xv[r] = vld1q_f32(xr[r] + off);
+            for (int c = 0; c < C; ++c) wv[c] = load4(wr[c] + off);
+            for (int r = 0; r < R; ++r)
+                for (int c = 0; c < C; ++c) acc[r][c][a] = vfmaq_f32(acc[r][c][a], xv[r], wv[c]);
+        }
+    }
+    for (; k + 4 <= n; k += 4)
+        for (int r = 0; r < R; ++r)
+            for (int c = 0; c < C; ++c)
+                acc[r][c][0] = vfmaq_f32(acc[r][c][0], vld1q_f32(xr[r] + k), load4(wr[c] + k));
+    for (int r = 0; r < R; ++r)
+        for (int c = 0; c < C; ++c)
+            sum[r][c] = vaddvq_f32(vaddq_f32(vaddq_f32(acc[r][c][0], acc[r][c][1]),
+                                             vaddq_f32(acc[r][c][2], acc[r][c][3])));
+#else
+    for (int r = 0; r < R; ++r)
+        for (int c = 0; c < C; ++c) sum[r][c] = 0.0f;
+#endif
+    for (; k < n; ++k)
+        for (int r = 0; r < R; ++r)
+            for (int c = 0; c < C; ++c) sum[r][c] += xr[r][k] * to_f32(wr[c][k]);
+    for (int r = 0; r < R; ++r)
+        for (int c = 0; c < C; ++c) yr[r][j + static_cast<size_t>(c)] = sum[r][c];
+}
+
+template <typename WT, int R>
+void tile_rows(const float* const* xr, const WT* const* wr, int cols, size_t n, float* const* yr,
+               size_t j) {
+    if (cols == 2) tile<WT, R, 2>(xr, wr, n, yr, j);
+    else tile<WT, R, 1>(xr, wr, n, yr, j);
+}
+
+// Outputs [j_begin, j_end) for every row of x, in 2 x 2 tiles. Loop order: a
+// 2-feature slice of W stays in the fastest cache while all tokens pass over
+// it. With one token (decode) this is one dot product per output, as before.
+template <typename WT>
+void linear_range(const Matrix& x, const WT* W, Matrix& y, size_t j_begin, size_t j_end) {
+    constexpr size_t TR = 2, TC = 2;
+    const size_t n = x.cols;
+    for (size_t j = j_begin; j < j_end; j += TC) {
+        const int cols = static_cast<int>(std::min(TC, j_end - j));
+        const WT* wr[TC];
+        for (size_t c = 0; c < TC; ++c)
+            wr[c] = W + (j + (static_cast<int>(c) < cols ? c : 0)) * n;
+        for (size_t r = 0; r < x.rows; r += TR) {
+            const int rows = static_cast<int>(std::min(TR, x.rows - r));
+            const float* xr[TR];
+            float* yr[TR];
+            for (size_t i = 0; i < TR; ++i) {
+                const size_t row = r + (static_cast<int>(i) < rows ? i : 0);
+                xr[i] = x.row(row);
+                yr[i] = y.row(row);
+            }
+            if (rows == 2) tile_rows<WT, 2>(xr, wr, cols, n, yr, j);
+            else tile_rows<WT, 1>(xr, wr, cols, n, yr, j);
+        }
+    }
+}
+
+}  // namespace
+
 Matrix linear(const Matrix& x, WeightRef W, size_t out_features) {
-    const size_t in_features = x.cols;
     Matrix y(x.rows, out_features);
     auto work = [&](size_t j_begin, size_t j_end) {
-        for (size_t r = 0; r < x.rows; ++r) {
-            const float* in = x.row(r);
-            float* out = y.row(r);
-            if (W.dtype == DType::F16) {
-                for (size_t j = j_begin; j < j_end; ++j)
-                    out[j] = dot_f16(in, W.f16() + j * in_features, in_features);
-            } else {
-                for (size_t j = j_begin; j < j_end; ++j)
-                    out[j] = dot(in, W.f32() + j * in_features, in_features);
-            }
-        }
+        if (W.dtype == DType::F16) linear_range(x, W.f16(), y, j_begin, j_end);
+        else linear_range(x, W.f32(), y, j_begin, j_end);
     };
     if (g_pool) g_pool->parallel_for(out_features, work);
     else work(0, out_features);

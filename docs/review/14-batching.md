@@ -18,6 +18,9 @@ Search for `REVIEW(` (new spots: `batching`, `sequence-state`, `continuous-batch
 6. **The scheduler's threading:** one mutex for the queue, a condition variable to sleep, futures
    and promises to hand results back, and how shutdown avoids hanging.
 
+7. **Prefix caching** (`docs/prefix-cache.md`, `REVIEW(prefix-cache)`): why reusing a prompt's
+   start is exact, why one token is always recomputed, and why it helps where batching cannot.
+
 ## Questions an interviewer could ask
 - What is continuous batching (vLLM, TGI)? How does it differ from static batching?
 - Why does batching help decode much more than prefill?

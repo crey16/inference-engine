@@ -12,7 +12,8 @@ curl -s localhost:8080/generate -d '{"prompt":"The capital of France is","max_to
 
 Options: `--host IP` (default `127.0.0.1`: only this machine), `--port N`, `--max-batch B`
 (requests generating together, default 8), `--max-waiting N` (queued + running before new
-requests get 503, default 64), `--api-key-env VAR` (require `Authorization: Bearer <value of
+requests get 503, default 64), `--prefix-cache-mb MB` (reuse the shared start of prompts,
+default 512, 0 = off; `docs/prefix-cache.md`), `--api-key-env VAR` (require `Authorization: Bearer <value of
 VAR>`), `--threads N`. At start-up the server runs one token through the model so the weights
 are read from disk before the first real request (a cold 1.7B start costs ~2 s more).
 Ctrl-C (SIGINT) or SIGTERM stops it after open connections finish.
@@ -37,7 +38,7 @@ Body: a JSON object. Unknown fields are rejected (400), so a typo is never silen
 Response (200):
 ```json
 {"text":" Paris.","finish_reason":"end_of_text","choice":null,"prompt_tokens":6,
- "generated_tokens":2,"prefill_seconds":0.031,"decode_seconds":0.012}
+ "generated_tokens":2,"cached_tokens":0,"prefill_seconds":0.031,"decode_seconds":0.012}
 ```
 `finish_reason` is one of `length`, `end_of_text`, `stop_string`, `cancelled`, `choice`.
 With `choices`, `choice` is the index of the chosen string. Text that ends inside a multi-byte
@@ -113,5 +114,6 @@ results equal to the library's, choices, streaming (pieces add up to the final t
 
 These requests are almost all prompt and only 1-2 generated tokens. Prompt processing is
 already compute-bound, so batching cannot speed it up (batching helps generation, see
-`docs/batching.md`). What would help here is reusing the part of the prompt that every request
-shares (system message, chat template): prefix caching.
+`docs/batching.md`). What helps is reusing the part of the prompt that every request shares
+(system message, chat template): with the prefix cache, 4 clients take 0.69 s on the first
+round and 0.13 s when prompts repeat (`docs/prefix-cache.md`).

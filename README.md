@@ -57,6 +57,9 @@ higher numbers for both engines, e.g. 258 versus 195 decode at 6 threads on 2026
   1.7B Q8_0 rises from 87 to 179 tokens/s with 4 requests. See [`docs/batching.md`](docs/batching.md).
 - **HTTP server** (`engine serve`): a hand-written HTTP/1.1 + JSON API with streaming,
   choices, chat messages and an API key, on the batching scheduler. See [`docs/server.md`](docs/server.md).
+- **Prefix cache:** requests that share a prompt start reuse its keys and values (exact same
+  output): 4 short-answer chat requests 1.2 s -> 0.69 s, 0.13 s when prompts repeat. See
+  [`docs/prefix-cache.md`](docs/prefix-cache.md).
 - Numbers vary by a few percent between runs; full tables, ranges and method in
   [`docs/benchmarks.md`](docs/benchmarks.md). Reproduce with `tools/bench_vs_llamacpp.sh`.
 
@@ -133,7 +136,7 @@ Every optimization is held to the same output, never "close enough":
   each alone, for every weight format, and so do requests joining and leaving a running batch.
 - **HTTP server:** end-to-end tests over real sockets give the same results as the library,
   for single, streaming and concurrent requests.
-- **143 GoogleTest tests.** Each feature was also checked by breaking it on purpose and
+- **145 GoogleTest tests.** Each feature was also checked by breaking it on purpose and
   confirming a test fails ([`docs/testing.md`](docs/testing.md)).
 
 ## Quick start
@@ -186,7 +189,7 @@ Threads default to the number of performance cores; override with `--threads N`.
 ## Next
 
 - **CUDA** versions of the hot operations (float16 weights), verified against the CPU.
-- Later: 4-bit weights, prefix caching (reuse the shared start of prompts).
+- Later: 4-bit weights.
 
 ## Layout
 

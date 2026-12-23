@@ -25,8 +25,10 @@ struct WeightRef {
     WeightRef() = default;
     WeightRef(const float* p) : data(p), dtype(DType::F32) {}  // NOLINT: implicit on purpose
     WeightRef(const uint16_t* p) : data(p), dtype(DType::F16) {}
+    WeightRef(const BlockQ8_0* p) : data(p), dtype(DType::Q8_0) {}
     const float* f32() const { return static_cast<const float*>(data); }
     const uint16_t* f16() const { return static_cast<const uint16_t*>(data); }
+    const BlockQ8_0* q8_0() const { return static_cast<const BlockQ8_0*>(data); }
 };
 
 // y = x * W^T. `W` is [out_features, x.cols], row-major (Hugging Face layout).
@@ -61,5 +63,12 @@ float dot_f16(const float* a, const uint16_t* b, size_t n);
 // even), done in software so the result is the same on every CPU.
 float half_to_float(uint16_t h);
 uint16_t float_to_half(float f);
+
+// Quantizes n floats (n a multiple of 32) into n/32 Q8_0 blocks, with
+// llama.cpp's rule: d = max|x| / 127, q = round(x / d) (halves away from zero).
+void quantize_row_q8_0(const float* x, size_t n, BlockQ8_0* out);
+
+// Sum over blocks of d_a * d_b * (integer dot product of the 32 values).
+float dot_q8_0(const BlockQ8_0* a, const BlockQ8_0* b, size_t n_blocks);
 
 }  // namespace engine

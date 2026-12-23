@@ -67,7 +67,25 @@ const float* TensorView::f32() const {
     return static_cast<const float*>(data);
 }
 
-size_t dtype_size(DType t) { return t == DType::F16 ? 2 : 4; }
+uint64_t tensor_bytes(DType t, const std::vector<uint64_t>& shape) {
+    uint64_t n = 1;
+    for (uint64_t d : shape) n *= d;
+    switch (t) {
+        case DType::F32:
+        case DType::I32: return n * 4;
+        case DType::F16: return n * 2;
+        case DType::Q8_0:
+            if (shape.empty() || shape.back() % kQ8Block != 0)
+                throw std::runtime_error("Q8_0 rows must be a multiple of 32 values");
+            return n / kQ8Block * sizeof(BlockQ8_0);
+    }
+    throw std::runtime_error("unknown dtype");
+}
+
+const BlockQ8_0* TensorView::q8_0() const {
+    if (dtype != DType::Q8_0) throw std::runtime_error("tensor is not Q8_0");
+    return static_cast<const BlockQ8_0*>(data);
+}
 
 const uint16_t* TensorView::f16() const {
     if (dtype != DType::F16) throw std::runtime_error("tensor is not float16");
@@ -121,7 +139,7 @@ WeightFile::WeightFile(const std::string& path) {
             std::string name = cur.read_string(cur.read<uint32_t>());
             TensorView t{};
             uint32_t dtype = cur.read<uint32_t>();
-            if (dtype > 2) throw std::runtime_error(name + ": unknown dtype");
+            if (dtype > 3) throw std::runtime_error(name + ": unknown dtype");
             t.dtype = static_cast<DType>(dtype);
             uint32_t ndim = cur.read<uint32_t>();
             for (uint32_t d = 0; d < ndim; ++d) t.shape.push_back(cur.read<uint64_t>());
@@ -130,7 +148,13 @@ WeightFile::WeightFile(const std::string& path) {
 
             if (offset > map_size_ || t.nbytes > map_size_ - offset)
                 throw std::runtime_error(name + ": data lies outside the file");
-            if (t.nbytes != t.num_elements() * dtype_size(t.dtype))
+            uint64_t expected = 0;
+            try {
+                expected = tensor_bytes(t.dtype, t.shape);
+            } catch (const std::runtime_error& e) {
+                throw std::runtime_error(name + ": " + e.what());
+            }
+            if (t.nbytes != expected)
                 throw std::runtime_error(name + ": size does not match shape");
             if (offset % alignof(float) != 0)
                 throw std::runtime_error(name + ": data is misaligned");

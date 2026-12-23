@@ -12,6 +12,8 @@
 #include <chrono>
 #include <cstdio>
 #include <exception>
+#include <fstream>
+#include <iterator>
 #include <random>
 #include <algorithm>
 #include <cstdlib>
@@ -230,6 +232,35 @@ static int generate_main(int argc, char** argv) {
 // other programs; (3) prefill and decode timed separately, because they are
 // limited by different things (arithmetic versus memory bandwidth);
 // (4) a steady clock, which never jumps when the system time changes.
+// Two versions of one model (e.g. float32 and Q8_0) on the same text.
+static int compare_cmd(int argc, char** argv) {
+    if (argc < 5)
+        throw std::runtime_error("usage: engine compare <model dir A> <model dir B> <text file> [--tokens N]");
+    const std::string dir_a = argv[2], dir_b = argv[3];
+    size_t max_tokens = 1024;
+    for (int i = 5; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--tokens" && i + 1 < argc) max_tokens = std::stoul(argv[++i]);
+        else if (a == "--threads" && i + 1 < argc) engine::set_num_threads(std::stoul(argv[++i]));
+        else throw std::runtime_error("unknown option " + a);
+    }
+    std::ifstream in(argv[4], std::ios::binary);
+    if (!in) throw std::runtime_error(std::string("cannot read ") + argv[4]);
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const engine::Tokenizer tok(dir_a + "/tokenizer.bin");
+    std::vector<int32_t> ids = tok.encode(text);
+    if (ids.size() > max_tokens) ids.resize(max_tokens);
+    engine::WeightFile wa(dir_a + "/model.bin"), wb(dir_b + "/model.bin");
+    const engine::Model ma(wa), mb(wb);
+    const engine::CompareReport r = engine::compare_models(ma, mb, ids);
+    std::printf("%zu positions\n", r.positions);
+    std::printf("perplexity   A %.4f | B %.4f (%+.2f%%)\n", r.perplexity_a, r.perplexity_b,
+                100.0 * (r.perplexity_b / r.perplexity_a - 1.0));
+    std::printf("KL(A||B)     mean %.6f | max %.6f nats\n", r.mean_kl, r.max_kl);
+    std::printf("top token    same at %.2f%% of positions\n", 100.0 * r.top1_agreement);
+    return 0;
+}
+
 static int bench_cmd(int argc, char** argv) {
     if (argc < 3) throw std::runtime_error("usage: engine bench <model dir> [options]");
     const std::string dir = argv[2];
@@ -326,6 +357,7 @@ int main(int argc, char** argv) {
         if (cmd == "tokenize" && argc == 4) return tokenize_cmd(argv[2], argv[3]);
         if (cmd == "generate") return generate_main(argc, argv);
         if (cmd == "bench") return bench_cmd(argc, argv);
+        if (cmd == "compare") return compare_cmd(argc, argv);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "error: %s\n", e.what());
         return 1;
@@ -340,6 +372,7 @@ int main(int argc, char** argv) {
                  "                       [--threads N]\n"
                  "       engine bench <model dir> [--prompt N] [--gen N] [--runs R] [--compare]\n"
                  "                    [--threads N]\n"
+                 "       engine compare <model dir A> <model dir B> <text file> [--tokens N]\n"
                  "  Threads default to the number of performance cores.\n");
     return 2;
 }

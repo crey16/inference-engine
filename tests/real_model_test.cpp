@@ -6,11 +6,13 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <sstream>
 
 #include "engine.h"
 #include "model.h"
 #include "test_paths.h"
+#include "tokenizer.h"
 #include "verify.h"
 #include "weights.h"
 
@@ -68,6 +70,37 @@ TEST(Float16Models, MatchPyTorchReference) {
         ++checked;
     }
     if (checked == 0) GTEST_SKIP() << "no float16 models; see tools/convert_model.py";
+}
+
+// Real 8-bit models are NOT compared logit by logit with PyTorch: rounding
+// inputs to 8 bits is a step function, so a 1e-7 float difference can move a
+// value to the next step, and layer 1 alone then differs by ~0.04 (measured,
+// docs/int8.md). The tiny model checks the arithmetic exactly; here the
+// quality against float32 is checked, as quantization is usually evaluated.
+// Measured 2026-12-23: 135M KL 0.0050, top-1 96.8%, perplexity +0.9%;
+// 1.7B KL 0.0021, top-1 97.2%, +0.5% (PyTorch on the same Q8_0 function:
+// KL 0.0050 / 0.0021, top-1 97.1% / 97.2%).
+TEST(Q8Models, QualityCloseToFloat32) {
+    size_t checked = 0;
+    for (const char* name : {"models/smollm2-135m", "models/smollm2-1.7b-instruct"}) {
+        const std::string f32 = test::source_path(name);
+        const std::string q8 = f32 + "-q8";
+        if (!std::filesystem::exists(q8 + "/model.bin") || !std::filesystem::exists(f32 + "/model.bin"))
+            continue;
+        WeightFile wa(f32 + "/model.bin"), wb(q8 + "/model.bin");
+        EXPECT_EQ(wb.get("model.embed_tokens.weight").dtype, DType::Q8_0) << name;
+        const Model a(wa), b(wb);
+        std::ifstream in(test::source_path("tests/fixtures/eval-text.txt"));
+        const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        const Tokenizer tok(f32 + "/tokenizer.bin");
+        const CompareReport r = compare_models(a, b, tok.encode(text));
+        EXPECT_GT(r.positions, 600u);
+        EXPECT_LT(r.mean_kl, 0.01) << name;
+        EXPECT_GT(r.top1_agreement, 0.95) << name;
+        EXPECT_LT(r.perplexity_b / r.perplexity_a, 1.02) << name;
+        ++checked;
+    }
+    if (checked == 0) GTEST_SKIP() << "no Q8_0 models; see tools/convert_model.py --q8";
 }
 
 // The library API on the real model: greedy tokens equal PyTorch's, and text

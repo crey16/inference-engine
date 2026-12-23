@@ -162,8 +162,30 @@ void linear_range(const Matrix& x, const WT* W, Matrix& y, size_t j_begin, size_
 
 }  // namespace
 
+void linear_q8_range(const BlockQ8_0* xq, size_t rows, size_t nb, const BlockQ8_0* W, Matrix& y,
+                     size_t j_begin, size_t j_end);
+
 Matrix linear(const Matrix& x, WeightRef W, size_t out_features) {
     Matrix y(x.rows, out_features);
+    if (W.dtype == DType::Q8_0) {
+        // REVIEW(activation-quantization): With 8-bit weights the input rows
+        // are quantized to Q8_0 too (once per call), so each block's dot
+        // product is 32 multiplies of 8-bit integers, summed exactly in
+        // 32-bit integers, then scaled once by d_x * d_w. This is what
+        // llama.cpp does for Q8_0. It adds a second, small rounding error
+        // (the input's), which the PyTorch reference reproduces.
+        if (x.cols % kQ8Block != 0) throw std::runtime_error("linear: Q8_0 needs a multiple of 32 inputs");
+        const size_t nb = x.cols / kQ8Block;
+        std::vector<BlockQ8_0> xq(x.rows * nb);
+        for (size_t r = 0; r < x.rows; ++r) quantize_row_q8_0(x.row(r), x.cols, &xq[r * nb]);
+        const BlockQ8_0* Wq = W.q8_0();
+        auto work = [&](size_t j_begin, size_t j_end) {
+            linear_q8_range(xq.data(), x.rows, nb, Wq, y, j_begin, j_end);
+        };
+        if (g_pool) g_pool->parallel_for(out_features, work);
+        else work(0, out_features);
+        return y;
+    }
     auto work = [&](size_t j_begin, size_t j_end) {
         if (W.dtype == DType::F16) linear_range(x, W.f16(), y, j_begin, j_end);
         else linear_range(x, W.f32(), y, j_begin, j_end);
@@ -174,7 +196,13 @@ Matrix linear(const Matrix& x, WeightRef W, size_t out_features) {
 }
 
 void weight_row(WeightRef W, size_t row, size_t n, float* out) {
-    if (W.dtype == DType::F16) {
+    if (W.dtype == DType::Q8_0) {
+        const BlockQ8_0* src = W.q8_0() + row * (n / kQ8Block);
+        for (size_t i = 0; i < n; ++i) {
+            const BlockQ8_0& b = src[i / kQ8Block];
+            out[i] = half_to_float(b.d) * static_cast<float>(b.qs[i % kQ8Block]);
+        }
+    } else if (W.dtype == DType::F16) {
         const uint16_t* src = W.f16() + row * n;
         for (size_t i = 0; i < n; ++i) out[i] = half_to_float(src[i]);
     } else {
@@ -310,6 +338,133 @@ void apply_rope(float* vec, size_t head_dim, size_t pos, const float* inv_freq) 
         const float b = vec[i + half];
         vec[i] = a * c - b * s;
         vec[i + half] = b * c + a * s;
+    }
+}
+
+namespace {
+// Hardware half -> float where available (same result as half_to_float,
+// which the Half tests check on all 65,536 values), else the software one.
+inline float scale_of(uint16_t h) {
+#if defined(__ARM_NEON)
+    __fp16 v;
+    std::memcpy(&v, &h, sizeof v);
+    return static_cast<float>(v);
+#else
+    return half_to_float(h);
+#endif
+}
+}  // namespace
+
+void quantize_row_q8_0(const float* x, size_t n, BlockQ8_0* out) {
+    for (size_t b = 0; b < n / kQ8Block; ++b) {
+        const float* v = x + b * kQ8Block;
+        float amax = 0.0f;
+        for (size_t i = 0; i < kQ8Block; ++i) amax = std::max(amax, std::fabs(v[i]));
+        const float d = amax / 127.0f;
+        const float id = d != 0.0f ? 1.0f / d : 0.0f;
+        out[b].d = float_to_half(d);
+        for (size_t i = 0; i < kQ8Block; ++i)
+            out[b].qs[i] = static_cast<int8_t>(std::round(v[i] * id));  // halves away from zero
+    }
+}
+
+namespace {
+
+// REVIEW(int8-dot): vdotq_s32 multiplies 16 pairs of 8-bit integers and adds
+// each group of 4 products into one of 4 32-bit lanes: 16 multiply-adds in
+// one instruction, four times as many as a float32 FMA does. Integer sums are
+// exact, so the only rounding is in the per-block float scaling. Two float
+// accumulators (even and odd blocks) let consecutive blocks overlap.
+//
+// R x C tile of int8 dot products. Each output is summed in exactly
+// dot_q8_0's order (even blocks into one float accumulator, odd blocks into
+// another, then the leftover block), so results equal dot_q8_0's bit for bit.
+template <int R, int C>
+void q8_tile(const BlockQ8_0* const* xr, const BlockQ8_0* const* wr, size_t nb, float* const* yr,
+             size_t j) {
+    size_t i = 0;
+    float sum[R][C];
+#if defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+    float32x4_t acc0[R][C], acc1[R][C];
+    for (int r = 0; r < R; ++r)
+        for (int c = 0; c < C; ++c) acc0[r][c] = acc1[r][c] = vdupq_n_f32(0.0f);
+    for (; i + 2 <= nb; i += 2) {
+        int8x16_t xa[R][4], wa[C][4];
+        float xd[R][2], wd[C][2];
+        for (int r = 0; r < R; ++r) {
+            const BlockQ8_0* b = xr[r] + i;
+            xa[r][0] = vld1q_s8(b[0].qs); xa[r][1] = vld1q_s8(b[0].qs + 16);
+            xa[r][2] = vld1q_s8(b[1].qs); xa[r][3] = vld1q_s8(b[1].qs + 16);
+            xd[r][0] = scale_of(b[0].d); xd[r][1] = scale_of(b[1].d);
+        }
+        for (int c = 0; c < C; ++c) {
+            const BlockQ8_0* b = wr[c] + i;
+            wa[c][0] = vld1q_s8(b[0].qs); wa[c][1] = vld1q_s8(b[0].qs + 16);
+            wa[c][2] = vld1q_s8(b[1].qs); wa[c][3] = vld1q_s8(b[1].qs + 16);
+            wd[c][0] = scale_of(b[0].d); wd[c][1] = scale_of(b[1].d);
+        }
+        for (int r = 0; r < R; ++r)
+            for (int c = 0; c < C; ++c) {
+                int32x4_t p0 = vdotq_s32(vdupq_n_s32(0), xa[r][0], wa[c][0]);
+                p0 = vdotq_s32(p0, xa[r][1], wa[c][1]);
+                int32x4_t p1 = vdotq_s32(vdupq_n_s32(0), xa[r][2], wa[c][2]);
+                p1 = vdotq_s32(p1, xa[r][3], wa[c][3]);
+                acc0[r][c] = vmlaq_n_f32(acc0[r][c], vcvtq_f32_s32(p0), xd[r][0] * wd[c][0]);
+                acc1[r][c] = vmlaq_n_f32(acc1[r][c], vcvtq_f32_s32(p1), xd[r][1] * wd[c][1]);
+            }
+    }
+    for (int r = 0; r < R; ++r)
+        for (int c = 0; c < C; ++c) sum[r][c] = vaddvq_f32(acc0[r][c]) + vaddvq_f32(acc1[r][c]);
+#else
+    for (int r = 0; r < R; ++r)
+        for (int c = 0; c < C; ++c) sum[r][c] = 0.0f;
+#endif
+    for (; i < nb; ++i)
+        for (int r = 0; r < R; ++r)
+            for (int c = 0; c < C; ++c) {
+                int32_t s = 0;
+                for (size_t k = 0; k < kQ8Block; ++k)
+                    s += static_cast<int32_t>(xr[r][i].qs[k]) * static_cast<int32_t>(wr[c][i].qs[k]);
+                sum[r][c] += static_cast<float>(s) * (scale_of(xr[r][i].d) * scale_of(wr[c][i].d));
+            }
+    for (int r = 0; r < R; ++r)
+        for (int c = 0; c < C; ++c) yr[r][j + static_cast<size_t>(c)] = sum[r][c];
+}
+
+}  // namespace
+
+// Same loop structure as the float linear_range: 2 x 2 tiles, a 2-row slice
+// of W stays in cache while all tokens pass over it; one token = one
+// dot_q8_0 per output.
+float dot_q8_0(const BlockQ8_0* a, const BlockQ8_0* b, size_t n_blocks) {
+    float result = 0.0f;
+    float* out[1] = {&result};
+    q8_tile<1, 1>(&a, &b, n_blocks, out, 0);
+    return result;
+}
+
+void linear_q8_range(const BlockQ8_0* xq, size_t rows, size_t nb, const BlockQ8_0* W, Matrix& y,
+                     size_t j_begin, size_t j_end) {
+    constexpr size_t TR = 2, TC = 2;
+    const size_t width = rows == 1 ? 1 : TC;  // decode: one weight row at a time
+    for (size_t j = j_begin; j < j_end; j += width) {
+        const size_t cols = std::min(width, j_end - j);
+        const BlockQ8_0* wr[TC];
+        for (size_t c = 0; c < TC; ++c) wr[c] = W + (j + (c < cols ? c : 0)) * nb;
+        for (size_t r = 0; r < rows; r += TR) {
+            const size_t nr = std::min(TR, rows - r);
+            const BlockQ8_0* xr[TR];
+            float* yr[TR];
+            for (size_t i = 0; i < TR; ++i) {
+                const size_t row = r + (i < nr ? i : 0);
+                xr[i] = xq + row * nb;
+                yr[i] = y.row(row);
+            }
+            if (nr == 2 && cols == 2) q8_tile<2, 2>(xr, wr, nb, yr, j);
+            else if (nr == 2) q8_tile<2, 1>(xr, wr, nb, yr, j);
+            else if (cols == 2) q8_tile<1, 2>(xr, wr, nb, yr, j);
+            else q8_tile<1, 1>(xr, wr, nb, yr, j);
+        }
     }
 }
 

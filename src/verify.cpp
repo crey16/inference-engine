@@ -1,5 +1,6 @@
 #include "verify.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <stdexcept>
@@ -97,6 +98,54 @@ std::string format_report(const VerifyReport& report) {
         }
     }
     return out;
+}
+
+namespace {
+// Natural-log softmax of one row of logits, in double.
+std::vector<double> log_softmax(const float* logits, size_t n) {
+    double max = logits[0];
+    for (size_t i = 1; i < n; ++i) max = std::max(max, static_cast<double>(logits[i]));
+    double sum = 0.0;
+    for (size_t i = 0; i < n; ++i) sum += std::exp(logits[i] - max);
+    const double log_sum = max + std::log(sum);
+    std::vector<double> out(n);
+    for (size_t i = 0; i < n; ++i) out[i] = logits[i] - log_sum;
+    return out;
+}
+}  // namespace
+
+CompareReport compare_models(const Model& a, const Model& b, const std::vector<int32_t>& ids) {
+    if (ids.size() < 2) throw std::runtime_error("compare_models: need at least 2 tokens");
+    const Matrix la = a.forward(ids);
+    const Matrix lb = b.forward(ids);
+    if (la.cols != lb.cols) throw std::runtime_error("compare_models: vocabularies differ");
+    CompareReport r;
+    double nll_a = 0.0, nll_b = 0.0, kl_sum = 0.0;
+    size_t agree = 0;
+    for (size_t t = 0; t + 1 < ids.size(); ++t) {
+        const std::vector<double> pa = log_softmax(la.row(t), la.cols);
+        const std::vector<double> pb = log_softmax(lb.row(t), lb.cols);
+        double kl = 0.0;
+        size_t top_a = 0, top_b = 0;
+        for (size_t v = 0; v < pa.size(); ++v) {
+            kl += std::exp(pa[v]) * (pa[v] - pb[v]);
+            if (pa[v] > pa[top_a]) top_a = v;
+            if (pb[v] > pb[top_b]) top_b = v;
+        }
+        kl_sum += kl;
+        r.max_kl = std::max(r.max_kl, kl);
+        agree += top_a == top_b ? 1 : 0;
+        const size_t next = static_cast<size_t>(ids[t + 1]);
+        nll_a -= pa[next];
+        nll_b -= pb[next];
+    }
+    r.positions = ids.size() - 1;
+    const double n = static_cast<double>(r.positions);
+    r.perplexity_a = std::exp(nll_a / n);
+    r.perplexity_b = std::exp(nll_b / n);
+    r.mean_kl = kl_sum / n;
+    r.top1_agreement = static_cast<double>(agree) / n;
+    return r;
 }
 
 }  // namespace engine

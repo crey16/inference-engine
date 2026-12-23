@@ -26,6 +26,8 @@ ALIGN = 64          # tensor data starts on 64-byte boundaries
 DTYPE_F32 = 0
 DTYPE_I32 = 1
 DTYPE_F16 = 2
+DTYPE_Q8_0 = 3
+Q8_BLOCK = 32
 
 PROMPTS = [
     "The capital of France is",
@@ -35,11 +37,56 @@ PROMPTS = [
 GREEDY_NEW_TOKENS = 32
 
 
+def np_roundf(v: np.ndarray) -> np.ndarray:
+    """C's roundf (halves away from zero), elementwise, without the
+    0.49999997 + 0.5 trap of floor(v + 0.5). Same as llama.cpp's gguf-py."""
+    a = np.abs(v)
+    floored = np.floor(a)
+    return np.sign(v) * (floored + np.floor(2 * (a - floored)))
+
+
+class Q8Tensor:
+    """A weight matrix quantized to Q8_0 (see docs/int8.md): for each run of 32
+    values, a float16 scale d = max|w| / 127 and 32 int8 values round(w / d).
+    Same rule and byte layout as llama.cpp's Q8_0, so the C++ quantizer and
+    this one agree bit for bit."""
+
+    def __init__(self, arr: np.ndarray):
+        arr = np.asarray(arr, dtype=np.float32)
+        if arr.ndim != 2 or arr.shape[1] % Q8_BLOCK:
+            raise ValueError(f"Q8_0 needs a 2-D tensor with rows a multiple of 32, got {arr.shape}")
+        self.shape = arr.shape
+        self.ndim = 2
+        blocks = arr.reshape(-1, Q8_BLOCK)
+        d = np.abs(blocks).max(axis=1, keepdims=True) / np.float32(127)
+        with np.errstate(divide="ignore"):
+            inv = np.where(d == 0, np.float32(0), np.float32(1) / d).astype(np.float32)
+        self.q = np_roundf(blocks * inv).astype(np.int8)
+        self.d = d.astype(np.float16)
+        self.nbytes = self.q.shape[0] * (2 + Q8_BLOCK)
+
+    def tobytes(self) -> bytes:
+        rows = np.concatenate([self.d.astype("<f2").view(np.uint8), self.q.view(np.uint8)], axis=1)
+        return rows.tobytes()
+
+    def dequantize(self) -> np.ndarray:
+        return (self.q.astype(np.float32) * self.d.astype(np.float32)).reshape(self.shape)
+
+
+def dequantize_q8_0(raw: np.ndarray, shape) -> np.ndarray:
+    blocks = raw.reshape(-1, 2 + Q8_BLOCK)
+    d = blocks[:, :2].copy().view("<f2").astype(np.float32)
+    q = blocks[:, 2:].copy().view(np.int8).astype(np.float32)
+    return (q * d).reshape(shape)
+
+
 def write_container(path: Path, config_bytes: bytes, tensors: dict) -> None:
     """Write header, tensor table, then aligned tensor data."""
     entries = []
     for name, arr in tensors.items():
-        if arr.dtype == np.float32:
+        if isinstance(arr, Q8Tensor):
+            dtype = DTYPE_Q8_0
+        elif arr.dtype == np.float32:
             dtype = DTYPE_F32
         elif arr.dtype == np.int32:
             dtype = DTYPE_I32
@@ -77,11 +124,15 @@ def write_container(path: Path, config_bytes: bytes, tensors: dict) -> None:
             f.write(struct.pack("<QQ", offset, arr.nbytes))
         for (_, _, arr), offset in zip(entries, offsets):
             f.write(b"\x00" * (offset - f.tell()))
-            f.write(np.ascontiguousarray(arr).astype(arr.dtype.newbyteorder("<")).tobytes())
+            if isinstance(arr, Q8Tensor):
+                f.write(arr.tobytes())
+            else:
+                f.write(np.ascontiguousarray(arr).astype(arr.dtype.newbyteorder("<")).tobytes())
 
 
 def read_container(path: Path):
-    """Inverse of write_container: returns (config_bytes, {name: numpy array})."""
+    """Inverse of write_container: returns (config_bytes, {name: numpy array}).
+    Q8_0 tensors come back dequantized to float32."""
     data = Path(path).read_bytes()
     if data[:4] != MAGIC:
         raise ValueError(f"{path}: not a model file")
@@ -96,6 +147,10 @@ def read_container(path: Path):
         dtype, ndim = struct.unpack_from("<II", data, pos); pos += 8
         shape = struct.unpack_from(f"<{ndim}Q", data, pos); pos += 8 * ndim
         offset, nbytes = struct.unpack_from("<QQ", data, pos); pos += 16
+        if dtype == DTYPE_Q8_0:
+            raw = np.frombuffer(data, np.uint8, nbytes, offset)
+            tensors[name] = dequantize_q8_0(raw, shape)
+            continue
         np_dtype = {DTYPE_F32: np.dtype("<f4"), DTYPE_I32: np.dtype("<i4"),
                     DTYPE_F16: np.dtype("<f2")}[dtype]
         tensors[name] = np.frombuffer(data, np_dtype, nbytes // np_dtype.itemsize,
@@ -130,6 +185,35 @@ def load_model(path: Path):
     if tied:
         model.tie_weights()
     return model
+
+
+def fake_quantize_q8_0(x: torch.Tensor) -> torch.Tensor:
+    """Quantize and dequantize along the last dimension in blocks of 32, with
+    exactly the engine's rule for layer inputs (float32 math, roundf, float16
+    scale). Used to make PyTorch compute what the engine computes for Q8_0."""
+    shape = x.shape
+    b = x.to(torch.float32).reshape(-1, Q8_BLOCK)
+    d = b.abs().amax(dim=1, keepdim=True) / 127.0
+    inv = torch.where(d == 0, torch.zeros_like(d), 1.0 / d)
+    v = b * inv
+    a = v.abs()
+    fl = torch.floor(a)
+    q = torch.sign(v) * (fl + torch.floor(2 * (a - fl)))
+    return (q * d.half().float()).reshape(shape)
+
+
+def quantize_model_q8_0(model) -> None:
+    """Make a float32 model compute what the engine computes with Q8_0 weights:
+    every weight matrix becomes its dequantized Q8_0 value, and every linear
+    layer's input is quantized the same way first (a forward pre-hook). The
+    embedding lookup uses the dequantized table without input quantization."""
+    with torch.no_grad():
+        for p in model.parameters():
+            if p.dim() == 2:
+                p.copy_(torch.from_numpy(Q8Tensor(p.detach().numpy()).dequantize()))
+    for m in model.modules():
+        if isinstance(m, torch.nn.Linear):
+            m.register_forward_pre_hook(lambda _m, args: (fake_quantize_q8_0(args[0]),))
 
 
 def rope_settings(cfg):
@@ -185,9 +269,9 @@ def check_supported(cfg) -> None:
         raise SystemExit("Unsupported model:\n  " + "\n  ".join(problems))
 
 
-def export_model(model, out_dir: Path, f16: bool = False) -> None:
-    """With f16, weight matrices (2-D tensors) are stored as float16; norm
-    weights stay float32 (they are tiny and sensitive)."""
+def export_model(model, out_dir: Path, f16: bool = False, q8: bool = False) -> None:
+    """With f16, weight matrices (2-D tensors) are stored as float16; with q8,
+    as Q8_0. Norm weights stay float32 (they are tiny and sensitive)."""
     cfg = model.config
     tied = is_tied(model)
     tensors = {}
@@ -195,9 +279,12 @@ def export_model(model, out_dir: Path, f16: bool = False) -> None:
         if name == "lm_head.weight" and tied:
             continue  # same data as model.embed_tokens.weight
         arr = param.detach().to(torch.float32).cpu().numpy()
-        tensors[name] = arr.astype(np.float16) if f16 and arr.ndim == 2 else arr
+        if q8 and arr.ndim == 2:
+            tensors[name] = Q8Tensor(arr)
+        else:
+            tensors[name] = arr.astype(np.float16) if f16 and arr.ndim == 2 else arr
     write_container(out_dir / "model.bin", pack_config(cfg, tied), tensors)
-    total = sum(t.size for t in tensors.values())
+    total = sum(int(np.prod(t.shape)) for t in tensors.values())
     print(f"model.bin: {len(tensors)} tensors, {total / 1e6:.1f}M parameters")
 
 

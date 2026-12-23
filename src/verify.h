@@ -38,4 +38,20 @@ VerifyReport verify(const Model& model, const WeightFile& reference, size_t gree
 
 std::string format_report(const VerifyReport& report);
 
+// REVIEW(quantization-quality): Compares two versions of the same model (for
+// example float32 and 8-bit) on one token sequence, the way quantization is
+// usually evaluated: at each position, the KL divergence between the two
+// next-token distributions (how much probability moved), whether the top
+// token agrees, and each model's perplexity on the text (exp of the average
+// negative log-probability of the true next token; lower is better).
+struct CompareReport {
+    size_t positions = 0;
+    double perplexity_a = 0.0;
+    double perplexity_b = 0.0;
+    double mean_kl = 0.0;      // KL(a || b), in nats, averaged over positions
+    double max_kl = 0.0;
+    double top1_agreement = 0.0;  // fraction of positions with the same top token
+};
+CompareReport compare_models(const Model& a, const Model& b, const std::vector<int32_t>& ids);
+
 }  // namespace engine

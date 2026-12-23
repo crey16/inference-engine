@@ -26,6 +26,7 @@ WeightRef matrix(const WeightFile& file, const std::string& name,
     const TensorView& t = file.get(name);
     if (t.shape != expected_shape) throw std::runtime_error(name + ": unexpected shape");
     if (t.dtype == DType::F16) return WeightRef(t.f16());
+    if (t.dtype == DType::Q8_0) return WeightRef(t.q8_0());
     return WeightRef(t.f32());
 }
 

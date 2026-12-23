@@ -55,6 +55,8 @@ higher numbers for both engines, e.g. 258 versus 195 decode at 6 threads on 2026
   the same 8-bit function. See [`docs/int8.md`](docs/int8.md).
 - **Batching** (several requests per forward pass, continuous batching): total decode on
   1.7B Q8_0 rises from 87 to 179 tokens/s with 4 requests. See [`docs/batching.md`](docs/batching.md).
+- **HTTP server** (`engine serve`): a hand-written HTTP/1.1 + JSON API with streaming,
+  choices, chat messages and an API key, on the batching scheduler. See [`docs/server.md`](docs/server.md).
 - Numbers vary by a few percent between runs; full tables, ranges and method in
   [`docs/benchmarks.md`](docs/benchmarks.md). Reproduce with `tools/bench_vs_llamacpp.sh`.
 
@@ -129,7 +131,9 @@ Every optimization is held to the same output, never "close enough":
   to single-threaded; ThreadSanitizer reports no data races.
 - **Batching:** several sequences in one forward pass give bit-identical results to running
   each alone, for every weight format, and so do requests joining and leaving a running batch.
-- **125 GoogleTest tests.** Each feature was also checked by breaking it on purpose and
+- **HTTP server:** end-to-end tests over real sockets give the same results as the library,
+  for single, streaming and concurrent requests.
+- **143 GoogleTest tests.** Each feature was also checked by breaking it on purpose and
   confirming a test fails ([`docs/testing.md`](docs/testing.md)).
 
 ## Quick start
@@ -165,6 +169,7 @@ ctest --test-dir build             # add -LE slow to skip the real-model test
 ./build/engine verify models/smollm2-135m/model.bin models/smollm2-135m/reference.bin
 ./build/engine bench models/smollm2-135m --prompt 64 --gen 64 --compare
 ./build/engine compare models/smollm2-135m models/smollm2-135m-q8 tests/fixtures/eval-text.txt
+./build/engine serve models/smollm2-135m --port 8080      # HTTP API, see docs/server.md
 ```
 
 Threads default to the number of performance cores; override with `--threads N`.
@@ -181,13 +186,13 @@ Threads default to the number of performance cores; override with `--threads N`.
 ## Next
 
 - **CUDA** versions of the hot operations (float16 weights), verified against the CPU.
-- Later: an HTTP server on the continuous-batching scheduler, 4-bit weights.
+- Later: 4-bit weights, prefix caching (reuse the shared start of prompts).
 
 ## Layout
 
 | Path | What |
 |---|---|
-| `src/` | The engine: `engine` (public API), `scheduler` (continuous batching), `chat`, `constraint`, `weights`, `model`, `ops`, `thread_pool`, `tokenizer`, `unicode`, `sampler`, `verify`, `main` |
+| `src/` | The engine: `engine` (public API), `scheduler` (continuous batching), `server` / `http` / `json` (HTTP API), `chat`, `constraint`, `weights`, `model`, `ops`, `thread_pool`, `tokenizer`, `unicode`, `sampler`, `verify`, `main` |
 | `tests/` | GoogleTest suites and fixtures (a tiny random model, the SmolLM2 tokenizer with test cases) |
 | `tools/export_weights.py` | Hugging Face model to `model.bin`, `reference.bin`, `tokenizer.bin` |
 | `tools/export_tokenizer.py` | `tokenizer.json` to `tokenizer.bin`, plus tokenizer test cases |

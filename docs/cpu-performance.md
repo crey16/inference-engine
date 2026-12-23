@@ -62,6 +62,52 @@ Remaining options, in likely order of payoff:
    Decode is bandwidth-bound, so this is the biggest remaining lever.
 2. **Fewer hand-offs.** Fuse the q/k/v and the gate/up multiplies (same input) into one
    parallel job each, cutting 210 hand-offs per token to about 150.
-3. **Prefill:** reuse each weight row for several tokens while it is in cache (blocking),
-   or a matrix-multiply kernel tuned for batches. llama.cpp with Apple Accelerate is still
-   about 3x faster at prefill.
+3. ~~**Prefill:** reuse each weight row for several tokens while it is in cache.~~ Done
+   2026-12-23, see below. (Float16 weights, option 1, also done: `docs/float16.md`.)
+
+## Register blocking for prefill (2026-12-23)
+**Problem.** Prefill did one dot product per output: every multiply-add loaded one token
+vector and one weight vector. Loads, not arithmetic, set the speed: about 190 GFLOP/s on the
+1.7B model, a quarter of what 6 performance cores can do.
+
+**Fix.** Compute a small tile of outputs at once: 2 tokens x 2 output features. Each loaded
+token vector is used for 2 outputs and each weight vector for 2 tokens, so there are half as
+many loads per multiply-add. The loop keeps a 2-row slice of the weights in the fastest cache
+while every token of the prompt passes over it.
+
+**Constraint: exactly the same sums.** Each output in a tile is summed in exactly `dot()`'s
+order (four accumulators over 16 inputs, then the 4-wide tail, then a fixed horizontal add).
+So results are bit-identical to before, to decode (one token = one dot product per output),
+and across batch sizes and thread counts. The test `CacheInPiecesMatchesWholeSequence` was
+tightened from "within 1e-5" to exact equality, and `LinearTiles.EveryOutputEqualsDotExactly`
+checks every tile and edge shape for float32 and float16 weights.
+
+**What was measured on the way** (6 threads, 64-token prompt; machine load 4-7, so differences
+under ~10% are noise unless measured back to back):
+
+| Variant | 1.7B f16 prefill | 1.7B f16 decode | Notes |
+|---|---|---|---|
+| Before (one dot per output) | 55 tokens/s | 40.5 | |
+| 4x4 tiles, one accumulator per output | 128-137 | **25.0** | decode much slower |
+| ... with 1x8 tiles for decode | 115 | 28.1 | still slow |
+| ... with 1x1 tiles for decode (one chain) | 130 | 16.0 | slowest |
+| **2x2 tiles in dot()'s order (kept)** | 101-113 | **44** | bit-identical |
+| 3x2 / 2x3 tiles in dot()'s order | 100 / 95 | 44 / 39 | no better than 2x2 |
+| 4x4 prefill + dot() decode, back to back with 2x2 | 116-119 vs 105-113 | same | 5-10% faster, not exact |
+
+**Final numbers** (float32, one run, load 4-8; full table in `docs/benchmarks.md`): prefill
+on 135M 176 -> 313 tokens/s at 1 thread and about 800 -> 1,171 at 6; on 1.7B 11.1 -> 20.9 at 1
+thread and 58 -> 101 at 8. Against llama.cpp's own CPU kernels prefill is now 2.3-3.1x faster;
+llama.cpp with Apple Accelerate remains about 2x faster on 135M and 2-3x on 1.7B (6-8 threads).
+
+**What decode needs.** Decode is limited by memory traffic, and it was fastest with exactly
+the old dot product: **four independent addition chains through one contiguous weight row**.
+Reading several rows side by side (1x4, 1x8 tiles) gives the hardware prefetcher several
+streams to follow and was slower; a single chain (1x1) cannot keep enough loads in flight and
+was slowest. That is why each output keeps four accumulators, which in turn limits the tile
+to 2x2 (4 outputs x 4 accumulators = 16 of the 32 NEON registers).
+
+**Why not the faster 4x4 version.** It gained only 5-10% on prefill when measured back to back,
+and it would make a token's numbers depend on whether it went through prefill or decode. The
+exactness keeps the KV-cache and batching tests exact, which will matter again for the GPU and
+for batching.

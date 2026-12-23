@@ -25,23 +25,27 @@ Prefill = prompt processing, decode = generation, both in tokens per second.
 
 | | Threads | Prefill | Decode |
 |---|---|---|---|
-| **This engine** | 6 | 815 | **258** |
-| llama.cpp 1.2.0, same settings | 6 | 443 | 195 |
-| llama.cpp 1.2.0 with Apple Accelerate | 6 | 2,600 | 195 |
-| **This engine** | 1 | 176 | **124** |
-| llama.cpp 1.2.0, same settings | 1 | 81 | 72 |
+| **This engine** | 6 | **1,171** | **230** |
+| llama.cpp 1.2.0, same settings | 6 | 433 | 179 |
+| llama.cpp 1.2.0 with Apple Accelerate | 6 | 2,358 | 179 |
+| **This engine** | 1 | **313** | **119** |
+| llama.cpp 1.2.0, same settings | 1 | 101 | 55.5 |
+
+(One run on 2026-12-23 with the machine fairly busy, load average 4-8; quieter runs give
+higher numbers for both engines, e.g. 258 versus 195 decode at 6 threads on 2026-12-21.)
 
 - Same model converted for llama.cpp; greedy output is byte-identical on all three test
-  prompts, so both engines compute the same function. At 8 threads: 989 / 239 here versus
-  452 / 169 for llama.cpp.
+  prompts, so both engines compute the same function. At 8 threads: 1,270 / 221 here versus
+  404 / 135 for llama.cpp.
 - llama.cpp hands batched matrix multiplies to Apple's Accelerate library (the chip's matrix
-  coprocessor) once a batch reaches 32 tokens, which makes its prefill about 3x faster than
+  coprocessor) once a batch reaches 32 tokens, which makes its prefill about 2x faster than
   this engine's. "Same settings" rows run llama.cpp in 16-token batches, so they use its own
-  CPU kernels. Decode is one token at a time and never uses Accelerate.
-- **SmolLM2-1.7B-Instruct** (6.85 GB): decode 25.3 tokens/s at 8 threads versus 22.2 for
-  llama.cpp, 9.95 versus 6.8 at 1 thread. Decode then reads about 170 GB/s, close to the
-  chip's 273 GB/s memory bandwidth, which narrows the gap. Prefill 58 tokens/s (llama.cpp
-  with Accelerate: 188-307).
+  CPU kernels, which this engine's prefill beats by 2.7-3.1x. Decode is one token at a time
+  and never uses Accelerate.
+- **SmolLM2-1.7B-Instruct** (6.85 GB): decode 23.7-24.8 tokens/s at 6-8 threads versus
+  21.0-21.8 for llama.cpp, 9.3 versus 6.7 at 1 thread. Decode then reads about 170 GB/s,
+  close to the chip's 273 GB/s memory bandwidth, which narrows the gap. Prefill 101 tokens/s
+  at 8 threads (llama.cpp: 35.5 plain, 207-336 with Accelerate).
 - **Float16 weights** (half the bytes, float32 math): decode 245 to 337 tokens/s on 135M and
   25.7 to 40.5 on 1.7B (6 threads), with the same greedy output. See
   [`docs/float16.md`](docs/float16.md).
@@ -58,10 +62,14 @@ Each step was measured with `engine bench` and checked against PyTorch before mo
 | + KV cache | 2,570 ms | 19.6 tokens/s |
 | + thread pool (6 threads) | 511 ms | 66 tokens/s |
 | + ARM NEON SIMD dot product | 81 ms | 139 tokens/s |
-| + spin-wait pool with chunk claiming | **79 ms** | **253 tokens/s** |
+| + spin-wait pool with chunk claiming | 79 ms | 253 tokens/s |
+| + register-blocked prefill (2x2 tiles, same sums) | 43-55 ms | 253 tokens/s (unchanged) |
+| + float16 weights | **44-49 ms** | **337 tokens/s** |
 
-The last step is where decode stopped being limited by arithmetic: at 253 tokens/s the
-engine reads about 136 GB/s of weights, roughly half the chip's memory bandwidth. Details in
+The spin-wait step is where decode stopped being limited by arithmetic: at 253 tokens/s the
+engine reads about 136 GB/s of weights, roughly half the chip's memory bandwidth; float16
+halves the bytes per token. Register blocking changed prefill only, and every output is still
+summed in the same order, so the generated text did not change by a single byte. Details in
 [`docs/cpu-performance.md`](docs/cpu-performance.md).
 
 ## How it works

@@ -164,3 +164,20 @@ cache in both), load 6-11:
 
 llama.cpp's float16 CPU path is slower than its float32 one here; quantized formats are its
 real CPU path, so these rows are not a headline. See `docs/float16.md`.
+
+## 2026-12-23: register-blocked prefill (float32, against llama.cpp)
+After the 2x2 tiled `linear` (`docs/cpu-performance.md`). One run of
+`tools/bench_vs_llamacpp.sh` per row, machine load average 4-8.
+
+| Model | Threads | This engine prefill / decode | llama.cpp prefill plain / Accelerate | llama.cpp decode |
+|---|---|---|---|---|
+| 135M | 1 | 313 / 119 | 101 / 1262 | 55.5 |
+| 135M | 6 | 1171 / 230 | 433 / 2358 | 179 |
+| 135M | 8 | 1270 / 221 | 404 / 2456 | 135 |
+| 1.7B-Instruct | 1 | 20.9 / 9.28 | 7.6 / 254 | 6.7 |
+| 1.7B-Instruct | 6 | 82.5 / 24.8 | 36.5 / 336 | 21.8 |
+| 1.7B-Instruct | 8 | 101 / 23.7 | 35.5 / 207 | 21.0 |
+
+Prefill before this change (same settings, earlier runs): 135M 176 (1 thread) and 815
+(6 threads); 1.7B 11.1 (1), 49-53 (6), 58 (8). So prefill rose 1.4-1.8x on 135M and
+1.7-1.9x on 1.7B, with decode and output unchanged.

@@ -29,9 +29,14 @@ integers summed exactly in 32-bit integers (`vdotq_s32` does 16 of them in one i
 and the float work is one multiply-add per block: `sum += (d_x * d_w) * integer_sum`. This is
 what llama.cpp does for Q8_0.
 
-- Decode: one dot product per output, one weight row at a time (fastest, as with float).
-- Prefill: 2 x 2 tiles, each output summed in exactly the single dot product's order, so
-  prefill and decode give identical numbers.
+- **Fixed order per output** (`REVIEW(q8-order)`): block b's exact integer total is scaled
+  and added into accumulator `b % 4`; at the end, `(acc0 + acc1) + (acc2 + acc3)`. The kernel
+  handles four blocks at a time, so the four totals sit in one vector and one multiply-add
+  updates all four accumulators. Every kernel uses this order, so prefill and decode give
+  identical numbers. (It replaced a first version that scaled each of vdotq's four lanes
+  separately; the new order was also 10-30% faster on prefill.)
+- Decode: one output at a time, one weight row at a time (fastest, as with float).
+- Prefill: 2 x 2 tiles.
 - The embedding lookup dequantizes one row (`d * q`); the tied output layer uses the int8 path.
 
 ## Verification: why exact comparison stops working
@@ -59,14 +64,16 @@ float32 model, on a text (`tests/fixtures/eval-text.txt`, written for this proje
 
 | Model (653 positions) | Perplexity f32 -> Q8_0 | Mean KL | Top token same |
 |---|---|---|---|
-| 135M, this engine | 14.577 -> 14.708 (+0.90%) | 0.00500 | 96.8% |
+| 135M, this engine | 14.577 -> 14.693 (+0.80%) | 0.00496 | 98.0% |
 | 135M, PyTorch same function | 14.577 -> 14.745 (+1.15%) | 0.00504 | 97.1% |
-| 1.7B-Instruct, this engine | 7.576 -> 7.612 (+0.48%) | 0.00212 | 97.2% |
+| 1.7B-Instruct, this engine | 7.576 -> 7.573 (-0.03%) | 0.00206 | 97.4% |
 | 1.7B-Instruct, PyTorch same function | 7.576 -> 7.599 (+0.31%) | 0.00211 | 97.2% |
 | float16 (both models), this engine | unchanged | 0.000000 | 100% |
 
 The engine's float32 perplexity equals PyTorch's to 4 decimals, and the 8-bit statistics agree
-with PyTorch's (the small perplexity gap is the rounding-flip noise above). The larger model
+with PyTorch's (the small perplexity gap is the rounding-flip noise above: changing only the
+engine's summation order moved its 8-bit perplexity from +0.90% to +0.80% on 135M and from
++0.48% to -0.03% on 1.7B, with KL unchanged to two digits). The larger model
 loses less. The slow test `Q8Models.QualityCloseToFloat32` requires KL < 0.01, top-token
 agreement > 95% and perplexity within +2%.
 
@@ -85,9 +92,31 @@ Against llama.cpp 1.2.0 with the same models quantized by its own `llama-quantiz
 
 - **Decode is about even** with llama.cpp: ahead on 1.7B at 6 threads (76 vs 64), slightly
   behind at 1 thread and on 135M. Against our own float16, 1.7B decode went 44.6 -> 76.
-- **Prefill is about 2x behind** llama.cpp's Q8_0 kernels, which use the chip's 8-bit matrix
-  instruction (`smmla`, part of ARM's i8mm extension: a 2x8 by 8x2 integer multiply in one
-  instruction). That is the obvious next step for prefill.
+- **Prefill was about 2x behind** llama.cpp's Q8_0 kernels. After the fixed block order and
+  parallel attention (below), one run at 6 threads on 1.7B: prefill **219** tokens/s versus
+  389 (plain) / 442 (Accelerate) for llama.cpp, decode **84** versus 66. On 135M: prefill
+  1,305-1,780 (noisy machine) versus 2,675 / 3,241, decode 429 versus 434.
+
+### Tried and removed: the 8-bit matrix instruction (i8mm)
+The M4 has `smmla` (ARM's i8mm extension): a 2x8 by 8x2 int8 matrix product into a 2x2
+int32 result, 32 multiply-adds per instruction, twice `vdotq_s32`. llama.cpp uses it. A 2x2
+`smmla` kernel was written to the same fixed order (results bit-identical, tested), but it was
+**slower**: 160-177 tokens/s versus 196-213 without it, on 1.7B prefill. The data must first
+be shuffled into the 2x8 layout (8 shuffles for every 4 `smmla`). With the shuffles removed (wrong
+answers, as an upper bound) it only matched the plain kernel, so integer arithmetic is not
+what limits prefill here. A profile showed the rest: memory traffic inside the kernel, and
+threads idle while attention ran on one thread. llama.cpp also reorders ("repacks") weights
+into the instruction's layout once at load time; that, plus bigger tiles, would be the way
+to revisit it.
+
+### Parallel attention
+The profile (macOS `sample`, 256-token prompt) showed the worker threads waiting a large part
+of the time: attention ran on one thread. Heads are independent and each writes its own slice
+of the output, so they are now split across threads (`REVIEW(parallel-heads)` in
+`src/model.cpp`); every value is still computed by one thread in the same order, so outputs
+are unchanged (float32 text byte-identical, ThreadSanitizer clean). 1.7B Q8_0, 256-token
+prompt: time to first token 1.58 s -> 1.25-1.31 s; decode at that context 64 -> 70-77
+tokens/s. It helps every weight format.
 - **Same text:** greedy output is byte-identical to llama.cpp Q8_0 on 5 of 6 prompt/model
   pairs; the sixth agrees for about 18 tokens and then picks the other of two nearly tied
   tokens inside a repetition loop (rounding differences: llama.cpp rounds inputs halves-to-even

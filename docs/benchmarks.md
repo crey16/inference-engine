@@ -187,3 +187,7 @@ Full table and discussion in `docs/int8.md`. At 6 threads: 1.7B decode 76.2 toke
 64.0 for llama.cpp, prefill 180 versus 401 (plain) / 416 (Accelerate); 135M decode 420 versus
 445, prefill 1530 versus 2611 / 3785. GGUFs made locally with
 `llama-quantize models/gguf/<model>-f32.gguf models/gguf/<model>-q8_0.gguf Q8_0`.
+
+After the fixed Q8_0 block order and parallel attention (one run, 6 threads, load ~6): 1.7B
+prefill 219 / decode 83.9 versus llama.cpp 389 plain, 442 Accelerate / 66.4; 135M prefill 1305 /
+decode 429 versus 2675 / 3241 / 434.

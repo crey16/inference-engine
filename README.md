@@ -49,9 +49,9 @@ higher numbers for both engines, e.g. 258 versus 195 decode at 6 threads on 2026
 - **Float16 weights** (half the bytes, float32 math): decode 245 to 337 tokens/s on 135M and
   25.7 to 40.5 on 1.7B (6 threads), with the same greedy output. See
   [`docs/float16.md`](docs/float16.md).
-- **8-bit weights** (llama.cpp's Q8_0 format, integer dot products): 1.7B decode 76 tokens/s
-  at 6 threads (llama.cpp Q8_0: 64), prefill 180 (llama.cpp: 401-416). 135M: decode 420 versus
-  445. Perplexity +0.5% (1.7B) and +0.9% (135M) against float32, the same as PyTorch running
+- **8-bit weights** (llama.cpp's Q8_0 format, integer dot products): 1.7B decode 84 tokens/s
+  at 6 threads (llama.cpp Q8_0: 66), prefill 219 (llama.cpp: 389-442). 135M: decode 429 versus
+  434. Perplexity +0.5% (1.7B) and +0.9% (135M) against float32, the same as PyTorch running
   the same 8-bit function. See [`docs/int8.md`](docs/int8.md).
 - Numbers vary by a few percent between runs; full tables, ranges and method in
   [`docs/benchmarks.md`](docs/benchmarks.md). Reproduce with `tools/bench_vs_llamacpp.sh`.

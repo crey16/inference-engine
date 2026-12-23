@@ -111,3 +111,10 @@ to 2x2 (4 outputs x 4 accumulators = 16 of the 32 NEON registers).
 and it would make a token's numbers depend on whether it went through prefill or decode. The
 exactness keeps the KV-cache and batching tests exact, which will matter again for the GPU and
 for batching.
+
+## Parallel attention (2026-12-23)
+Attention ran on one thread while the other threads waited (seen with macOS `sample` on a
+256-token prompt). Its heads are independent, so they are split across the pool; each value is
+still computed by one thread in the same order, so results do not change. Gains grow with
+prompt length: 1.7B Q8_0 with 256 prompt tokens went from 1.58 s to about 1.3 s to the first
+token. Details in `docs/int8.md`.

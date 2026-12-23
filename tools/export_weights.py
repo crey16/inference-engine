@@ -27,6 +27,7 @@ DTYPE_F32 = 0
 DTYPE_I32 = 1
 DTYPE_F16 = 2
 DTYPE_Q8_0 = 3
+DTYPE_Q4_0 = 4
 Q8_BLOCK = 32
 
 PROMPTS = [
@@ -73,6 +74,46 @@ class Q8Tensor:
         return (self.q.astype(np.float32) * self.d.astype(np.float32)).reshape(self.shape)
 
 
+class Q4Tensor:
+    """A weight matrix quantized to Q4_0 (docs/int4.md), llama.cpp's rule and
+    layout: per 32 values, d = (value with the largest |w|) / -8 as float16,
+    and v = min(15, trunc(w / d + 8.5)); byte j holds value j (low 4 bits)
+    and value j + 16 (high 4 bits). Weight = d * (v - 8)."""
+
+    def __init__(self, arr: np.ndarray):
+        arr = np.asarray(arr, dtype=np.float32)
+        if arr.ndim != 2 or arr.shape[1] % Q8_BLOCK:
+            raise ValueError(f"Q4_0 needs a 2-D tensor with rows a multiple of 32, got {arr.shape}")
+        self.shape = arr.shape
+        self.ndim = 2
+        blocks = arr.reshape(-1, Q8_BLOCK)
+        idx = np.abs(blocks).argmax(axis=1)  # first index of the largest |w|, as in C
+        mx = blocks[np.arange(len(blocks)), idx][:, None]
+        d = (mx / np.float32(-8)).astype(np.float32)
+        with np.errstate(divide="ignore"):
+            inv = np.where(d == 0, np.float32(0), np.float32(1) / d).astype(np.float32)
+        v = np.trunc(blocks * inv + np.float32(8.5)).astype(np.int32)  # (int8_t) cast truncates
+        self.v = np.minimum(15, v).astype(np.uint8)
+        self.d = d.astype(np.float16)
+        self.nbytes = self.v.shape[0] * (2 + Q8_BLOCK // 2)
+
+    def tobytes(self) -> bytes:
+        packed = (self.v[:, :16] | (self.v[:, 16:] << 4)).astype(np.uint8)
+        rows = np.concatenate([self.d.astype("<f2").view(np.uint8), packed], axis=1)
+        return rows.tobytes()
+
+    def dequantize(self) -> np.ndarray:
+        return ((self.v.astype(np.float32) - 8) * self.d.astype(np.float32)).reshape(self.shape)
+
+
+def dequantize_q4_0(raw: np.ndarray, shape) -> np.ndarray:
+    blocks = raw.reshape(-1, 2 + Q8_BLOCK // 2)
+    d = blocks[:, :2].copy().view("<f2").astype(np.float32)
+    packed = blocks[:, 2:]
+    v = np.concatenate([packed & 0x0F, packed >> 4], axis=1).astype(np.float32)
+    return ((v - 8) * d).reshape(shape)
+
+
 def dequantize_q8_0(raw: np.ndarray, shape) -> np.ndarray:
     blocks = raw.reshape(-1, 2 + Q8_BLOCK)
     d = blocks[:, :2].copy().view("<f2").astype(np.float32)
@@ -86,6 +127,8 @@ def write_container(path: Path, config_bytes: bytes, tensors: dict) -> None:
     for name, arr in tensors.items():
         if isinstance(arr, Q8Tensor):
             dtype = DTYPE_Q8_0
+        elif isinstance(arr, Q4Tensor):
+            dtype = DTYPE_Q4_0
         elif arr.dtype == np.float32:
             dtype = DTYPE_F32
         elif arr.dtype == np.int32:
@@ -124,7 +167,7 @@ def write_container(path: Path, config_bytes: bytes, tensors: dict) -> None:
             f.write(struct.pack("<QQ", offset, arr.nbytes))
         for (_, _, arr), offset in zip(entries, offsets):
             f.write(b"\x00" * (offset - f.tell()))
-            if isinstance(arr, Q8Tensor):
+            if isinstance(arr, (Q8Tensor, Q4Tensor)):
                 f.write(arr.tobytes())
             else:
                 f.write(np.ascontiguousarray(arr).astype(arr.dtype.newbyteorder("<")).tobytes())
@@ -147,9 +190,9 @@ def read_container(path: Path):
         dtype, ndim = struct.unpack_from("<II", data, pos); pos += 8
         shape = struct.unpack_from(f"<{ndim}Q", data, pos); pos += 8 * ndim
         offset, nbytes = struct.unpack_from("<QQ", data, pos); pos += 16
-        if dtype == DTYPE_Q8_0:
+        if dtype in (DTYPE_Q8_0, DTYPE_Q4_0):
             raw = np.frombuffer(data, np.uint8, nbytes, offset)
-            tensors[name] = dequantize_q8_0(raw, shape)
+            tensors[name] = (dequantize_q8_0 if dtype == DTYPE_Q8_0 else dequantize_q4_0)(raw, shape)
             continue
         np_dtype = {DTYPE_F32: np.dtype("<f4"), DTYPE_I32: np.dtype("<i4"),
                     DTYPE_F16: np.dtype("<f2")}[dtype]
@@ -200,6 +243,23 @@ def fake_quantize_q8_0(x: torch.Tensor) -> torch.Tensor:
     fl = torch.floor(a)
     q = torch.sign(v) * (fl + torch.floor(2 * (a - fl)))
     return (q * d.half().float()).reshape(shape)
+
+
+Q4_KEEP_Q8 = {"model.embed_tokens.weight", "lm_head.weight"}
+
+
+def quantize_model_q4_0(model) -> None:
+    """As quantize_model_q8_0, but weight matrices take their Q4_0 values
+    (the embedding / output table its Q8_0 values). Inputs to every linear
+    layer are still quantized to Q8_0, as the engine does."""
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            if p.dim() == 2:
+                q = Q8Tensor if name in Q4_KEEP_Q8 else Q4Tensor
+                p.copy_(torch.from_numpy(q(p.detach().numpy()).dequantize()))
+    for m in model.modules():
+        if isinstance(m, torch.nn.Linear):
+            m.register_forward_pre_hook(lambda _m, args: (fake_quantize_q8_0(args[0]),))
 
 
 def quantize_model_q8_0(model) -> None:
@@ -269,9 +329,10 @@ def check_supported(cfg) -> None:
         raise SystemExit("Unsupported model:\n  " + "\n  ".join(problems))
 
 
-def export_model(model, out_dir: Path, f16: bool = False, q8: bool = False) -> None:
+def export_model(model, out_dir: Path, f16: bool = False, q8: bool = False, q4: bool = False) -> None:
     """With f16, weight matrices (2-D tensors) are stored as float16; with q8,
-    as Q8_0. Norm weights stay float32 (they are tiny and sensitive)."""
+    as Q8_0; with q4, as Q4_0 except the embedding table (also the output
+    layer when tied), which stays Q8_0. Norm weights stay float32."""
     cfg = model.config
     tied = is_tied(model)
     tensors = {}
@@ -279,7 +340,9 @@ def export_model(model, out_dir: Path, f16: bool = False, q8: bool = False) -> N
         if name == "lm_head.weight" and tied:
             continue  # same data as model.embed_tokens.weight
         arr = param.detach().to(torch.float32).cpu().numpy()
-        if q8 and arr.ndim == 2:
+        if q4 and arr.ndim == 2:
+            tensors[name] = Q8Tensor(arr) if name in Q4_KEEP_Q8 else Q4Tensor(arr)
+        elif q8 and arr.ndim == 2:
             tensors[name] = Q8Tensor(arr)
         else:
             tensors[name] = arr.astype(np.float16) if f16 and arr.ndim == 2 else arr

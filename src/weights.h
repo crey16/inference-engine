@@ -45,7 +45,13 @@ static_assert(sizeof(ModelConfig) == 48, "ModelConfig must match the exporter");
 // bytes per 32 weights, about 1.06 bytes per weight instead of 4 (float32)
 // or 2 (float16). The scale is chosen per block as max|w| / 127, so a block
 // with small weights keeps its precision even if another block is large.
-enum class DType : uint32_t { F32 = 0, I32 = 1, F16 = 2, Q8_0 = 3 };
+//
+// REVIEW(q4_0): Q4_0 (also llama.cpp's layout) stores each block of 32
+// weights as a float16 scale d plus 32 four-bit values packed two per byte:
+// byte j holds value j in its low 4 bits and value j + 16 in its high 4 bits.
+// A stored v (0..15) means d * (v - 8). 18 bytes per 32 weights = 4.5 bits.
+// The scale is chosen so the largest-magnitude weight maps exactly to -8.
+enum class DType : uint32_t { F32 = 0, I32 = 1, F16 = 2, Q8_0 = 3, Q4_0 = 4 };
 
 constexpr size_t kQ8Block = 32;  // weights per Q8_0 block
 struct BlockQ8_0 {
@@ -53,6 +59,11 @@ struct BlockQ8_0 {
     int8_t qs[kQ8Block];     // the 32 quantized values
 };
 static_assert(sizeof(BlockQ8_0) == 34, "BlockQ8_0 must be 34 bytes, as in the file");
+struct BlockQ4_0 {
+    uint16_t d;                // scale, float16 bits
+    uint8_t qs[kQ8Block / 2];  // 32 four-bit values, see above
+};
+static_assert(sizeof(BlockQ4_0) == 18, "BlockQ4_0 must be 18 bytes, as in the file");
 
 // Bytes a tensor of this dtype and shape takes in the file. Throws if the
 // shape is impossible for the dtype (Q8_0 needs rows that are a multiple of 32).
@@ -71,6 +82,7 @@ struct TensorView {
     const int32_t* i32() const;    // throws if dtype is not I32
     const uint16_t* f16() const;   // throws if dtype is not F16 (raw half-precision bits)
     const BlockQ8_0* q8_0() const; // throws if dtype is not Q8_0
+    const BlockQ4_0* q4_0() const; // throws if dtype is not Q4_0
 };
 
 class WeightFile {

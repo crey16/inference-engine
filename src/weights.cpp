@@ -75,11 +75,17 @@ uint64_t tensor_bytes(DType t, const std::vector<uint64_t>& shape) {
         case DType::I32: return n * 4;
         case DType::F16: return n * 2;
         case DType::Q8_0:
+        case DType::Q4_0:
             if (shape.empty() || shape.back() % kQ8Block != 0)
-                throw std::runtime_error("Q8_0 rows must be a multiple of 32 values");
-            return n / kQ8Block * sizeof(BlockQ8_0);
+                throw std::runtime_error("Q8_0/Q4_0 rows must be a multiple of 32 values");
+            return n / kQ8Block * (t == DType::Q8_0 ? sizeof(BlockQ8_0) : sizeof(BlockQ4_0));
     }
     throw std::runtime_error("unknown dtype");
+}
+
+const BlockQ4_0* TensorView::q4_0() const {
+    if (dtype != DType::Q4_0) throw std::runtime_error("tensor is not Q4_0");
+    return static_cast<const BlockQ4_0*>(data);
 }
 
 const BlockQ8_0* TensorView::q8_0() const {
@@ -139,7 +145,7 @@ WeightFile::WeightFile(const std::string& path) {
             std::string name = cur.read_string(cur.read<uint32_t>());
             TensorView t{};
             uint32_t dtype = cur.read<uint32_t>();
-            if (dtype > 3) throw std::runtime_error(name + ": unknown dtype");
+            if (dtype > 4) throw std::runtime_error(name + ": unknown dtype");
             t.dtype = static_cast<DType>(dtype);
             uint32_t ndim = cur.read<uint32_t>();
             for (uint32_t d = 0; d < ndim; ++d) t.shape.push_back(cur.read<uint64_t>());

@@ -1,5 +1,6 @@
-// Tests for 8-bit (Q8_0) weights: the quantizer, the int8 dot product, the
-// linear layer, file loading, and an 8-bit model checked against PyTorch.
+// Tests for 8-bit (Q8_0) and 4-bit (Q4_0) weights: the quantizers, the
+// integer dot products, the linear layer, file loading, and quantized models
+// checked against PyTorch.
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -208,4 +209,120 @@ TEST(CompareModels, PerplexityMatchesHandComputation) {
     for (size_t v = 0; v < logits.cols; ++v) sum += std::exp(logits.row(0)[v] - max);
     const double expected = std::exp(-(logits.row(0)[42] - max - std::log(sum)));
     EXPECT_NEAR(compare_models(m, m, ids).perplexity_a, expected, 1e-9 * expected);
+}
+
+// ---- 4-bit (Q4_0) ----
+
+namespace {
+std::vector<BlockQ4_0> quantize4(const std::vector<float>& x) {
+    std::vector<BlockQ4_0> q(x.size() / kQ8Block);
+    quantize_row_q4_0(x.data(), x.size(), q.data());
+    return q;
+}
+int value4(const BlockQ4_0& b, size_t k) {
+    return (k < 16 ? (b.qs[k] & 0x0F) : (b.qs[k - 16] >> 4)) - 8;
+}
+}  // namespace
+
+TEST(QuantizeQ4, ScaleNibblesAndClamp) {
+    // The largest magnitude is -1.6 (index 20), so d = -1.6 / -8 = 0.2 and
+    // each value becomes trunc(x / 0.2 + 8.5) - 8, at most 15 - 8 = 7.
+    std::vector<float> x(32, 0.0f);
+    x[20] = -1.6f;  // -> -8 (stored 0, high nibble of byte 4)
+    x[0] = 1.5f;    // 7.5 -> trunc(16.0) = 16: clamped to stored 15 -> 7
+    x[1] = 0.3f;    // 1.5 -> trunc(10.0) = 10 -> 2
+    x[2] = -0.3f;   // -1.5 -> trunc(7.0) = 7 -> -1
+    x[3] = 0.59f;   // 2.95 -> trunc(11.45) = 11 -> 3
+    const std::vector<BlockQ4_0> q = quantize4(x);
+    EXPECT_EQ(q[0].d, float_to_half(0.2f));
+    EXPECT_EQ(value4(q[0], 20), -8);
+    EXPECT_EQ(q[0].qs[4] >> 4, 0);
+    EXPECT_EQ(value4(q[0], 0), 7);
+    EXPECT_EQ(value4(q[0], 1), 2);
+    EXPECT_EQ(value4(q[0], 2), -1);
+    EXPECT_EQ(value4(q[0], 3), 3);
+    EXPECT_EQ(value4(q[0], 5), 0);  // zero stays zero
+    const std::vector<BlockQ4_0> zero = quantize4(std::vector<float>(32, 0.0f));
+    EXPECT_EQ(half_to_float(zero[0].d), 0.0f);  // -0.0 (0 / -8), as in llama.cpp
+}
+
+TEST(QuantizeQ4, ErrorIsAtMostHalfAStepExceptTheClampedTop) {
+    std::mt19937 rng(13);
+    const std::vector<float> x = random_values(32 * 64, rng);
+    const std::vector<BlockQ4_0> q = quantize4(x);
+    for (size_t i = 0; i < x.size(); ++i) {
+        const BlockQ4_0& b = q[i / 32];
+        const float d = std::fabs(half_to_float(b.d));
+        const float back = half_to_float(b.d) * static_cast<float>(value4(b, i % 32));
+        // Up to one full step where +8 had to be clamped to +7, else half a step;
+        // plus the float16 rounding of d.
+        EXPECT_LE(std::fabs(back - x[i]), 1.0f * d + 8.0f * d * 0.001f) << i;
+    }
+}
+
+TEST(DotQ4, MatchesExactBlockSum) {
+    std::mt19937 rng(17);
+    for (size_t nb : {1u, 3u, 4u, 18u, 257u}) {
+        const std::vector<BlockQ8_0> a = quantize(random_values(nb * 32, rng));
+        const std::vector<BlockQ4_0> b = quantize4(random_values(nb * 32, rng, 0.05f));
+        double exact = 0.0, magnitude = 0.0;
+        for (size_t i = 0; i < nb; ++i) {
+            long s = 0;
+            for (size_t k = 0; k < 32; ++k) s += a[i].qs[k] * value4(b[i], k);
+            const double scale = static_cast<double>(half_to_float(a[i].d)) * half_to_float(b[i].d);
+            exact += scale * static_cast<double>(s);
+            magnitude += std::fabs(scale * static_cast<double>(s));
+        }
+        EXPECT_NEAR(dot_q4_0(a.data(), b.data(), nb), exact, 1e-6 * magnitude + 1e-12) << nb;
+    }
+}
+
+TEST(LinearQ4, EqualsQuantizedDotExactly) {
+    std::mt19937 rng(19);
+    const size_t out = 13;
+    for (size_t nb : {1u, 4u, 7u, 18u}) {
+        const size_t in = nb * 32;
+        std::vector<BlockQ4_0> w;
+        for (size_t j = 0; j < out; ++j) {
+            const std::vector<BlockQ4_0> row = quantize4(random_values(in, rng, 0.1f));
+            w.insert(w.end(), row.begin(), row.end());
+        }
+        for (size_t rows : {1u, 2u, 5u}) {
+            Matrix x(rows, in);
+            x.data = random_values(rows * in, rng);
+            for (size_t threads : {1u, 3u}) {
+                set_num_threads(threads);
+                const Matrix y = linear(x, WeightRef(w.data()), out);
+                for (size_t r = 0; r < rows; ++r) {
+                    const std::vector<BlockQ8_0> xq = quantize(std::vector<float>(x.row(r), x.row(r) + in));
+                    for (size_t j = 0; j < out; ++j)
+                        ASSERT_EQ(y.row(r)[j], dot_q4_0(xq.data(), &w[j * nb], nb))
+                            << nb << " blocks, " << rows << " rows, " << threads << " threads";
+                }
+            }
+        }
+    }
+    set_num_threads(1);
+}
+
+TEST(WeightRowQ4, Dequantizes) {
+    std::mt19937 rng(23);
+    const std::vector<BlockQ4_0> q = quantize4(random_values(2 * 64, rng));
+    std::vector<float> out(64);
+    weight_row(WeightRef(q.data()), 1, 64, out.data());
+    for (size_t i = 0; i < 64; ++i)
+        EXPECT_EQ(out[i], half_to_float(q[2 + i / 32].d) * static_cast<float>(value4(q[2 + i / 32], i % 32)));
+    EXPECT_EQ(tensor_bytes(DType::Q4_0, {3, 64}), 3u * 2u * 18u);
+    EXPECT_THROW(tensor_bytes(DType::Q4_0, {3, 40}), std::runtime_error);
+}
+
+TEST(TinyModelQ4, MatchesPyTorchReference) {
+    WeightFile weights(test::source_path("tests/fixtures/tiny-q4/model.bin"));
+    WeightFile reference(test::source_path("tests/fixtures/tiny-q4/reference.bin"));
+    EXPECT_EQ(weights.get("model.layers.0.mlp.down_proj.weight").dtype, DType::Q4_0);
+    EXPECT_EQ(weights.get("model.embed_tokens.weight").dtype, DType::Q8_0);  // kept at 8 bits
+    Model model(weights);
+    const VerifyReport report = verify(model, reference, kGreedyTokens);
+    EXPECT_TRUE(report.passed(kLogitTolerance)) << format_report(report);
+    EXPECT_LT(report.max_logit_diff, 1e-4f) << format_report(report);
 }

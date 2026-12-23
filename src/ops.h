@@ -31,9 +31,11 @@ struct WeightRef {
     WeightRef(const float* p) : data(p), dtype(DType::F32) {}  // NOLINT: implicit on purpose
     WeightRef(const uint16_t* p) : data(p), dtype(DType::F16) {}
     WeightRef(const BlockQ8_0* p) : data(p), dtype(DType::Q8_0) {}
+    WeightRef(const BlockQ4_0* p) : data(p), dtype(DType::Q4_0) {}
     const float* f32() const { return static_cast<const float*>(data); }
     const uint16_t* f16() const { return static_cast<const uint16_t*>(data); }
     const BlockQ8_0* q8_0() const { return static_cast<const BlockQ8_0*>(data); }
+    const BlockQ4_0* q4_0() const { return static_cast<const BlockQ4_0*>(data); }
 };
 
 // y = x * W^T. `W` is [out_features, x.cols], row-major (Hugging Face layout).
@@ -75,5 +77,12 @@ void quantize_row_q8_0(const float* x, size_t n, BlockQ8_0* out);
 
 // Sum over blocks of d_a * d_b * (integer dot product of the 32 values).
 float dot_q8_0(const BlockQ8_0* a, const BlockQ8_0* b, size_t n_blocks);
+
+// llama.cpp's Q4_0 rule: d = (the value with the largest |x|) / -8,
+// stored v = min(15, trunc(x / d + 8.5)). Used by the tests (model files are
+// quantized in Python, by the same rule).
+void quantize_row_q4_0(const float* x, size_t n, BlockQ4_0* out);
+// Same as dot_q8_0, with 4-bit weights: x is the quantized input.
+float dot_q4_0(const BlockQ8_0* x, const BlockQ4_0* w, size_t n_blocks);
 
 }  // namespace engine

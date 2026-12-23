@@ -73,7 +73,7 @@ static int inspect(const std::string& path) {
         std::printf("  tied embeddings   %s\n", c.tie_word_embeddings ? "yes" : "no");
     }
 
-    uint64_t total = 0;
+    uint64_t total = 0, bytes = 0;
     std::printf("tensors:\n");
     for (const auto& name : file.names()) {
         const auto& t = file.get(name);
@@ -82,19 +82,30 @@ static int inspect(const std::string& path) {
             if (i) shape += " x ";
             shape += std::to_string(t.shape[i]);
         }
-        std::printf("  %-48s %s  [%s]", name.c_str(),
-                    t.dtype == DType::F32 ? "f32" : "i32", shape.c_str());
+        static const char* kNames[] = {"f32", "i32", "f16", "q8_0", "q4_0"};
+        std::printf("  %-48s %-4s  [%s]", name.c_str(), kNames[static_cast<int>(t.dtype)], shape.c_str());
         // Print the first values so they can be compared by eye with Python.
         uint64_t n = t.num_elements() < 3 ? t.num_elements() : 3;
         std::printf("  first:");
-        for (uint64_t i = 0; i < n; ++i) {
-            if (t.dtype == DType::F32) std::printf(" %.6g", t.f32()[i]);
-            else std::printf(" %d", t.i32()[i]);
+        if (t.dtype == DType::I32) {
+            for (uint64_t i = 0; i < n; ++i) std::printf(" %d", t.i32()[i]);
+        } else if (t.shape.size() == 2) {
+            std::vector<float> row(t.shape[1]);
+            engine::WeightRef ref;
+            if (t.dtype == DType::F32) ref = engine::WeightRef(t.f32());
+            else if (t.dtype == DType::F16) ref = engine::WeightRef(t.f16());
+            else if (t.dtype == DType::Q8_0) ref = engine::WeightRef(t.q8_0());
+            else ref = engine::WeightRef(t.q4_0());
+            engine::weight_row(ref, 0, row.size(), row.data());
+            for (uint64_t i = 0; i < n; ++i) std::printf(" %.6g", row[i]);
+        } else if (t.dtype == DType::F32) {
+            for (uint64_t i = 0; i < n; ++i) std::printf(" %.6g", t.f32()[i]);
         }
         std::printf("\n");
-        if (t.dtype == DType::F32) total += t.num_elements();
+        if (t.dtype != DType::I32) total += t.num_elements();
+        bytes += t.nbytes;
     }
-    std::printf("%zu tensors, %.1fM float parameters\n", file.names().size(), total / 1e6);
+    std::printf("%zu tensors, %.1fM parameters, %.1f MB\n", file.names().size(), total / 1e6, bytes / 1e6);
     return 0;
 }
 

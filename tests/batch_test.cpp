@@ -85,7 +85,8 @@ void expect_same(const GenerateResult& a, const GenerateResult& b, const std::st
 // single token. Each logits row must equal running that sequence alone, bit
 // for bit, for every weight format and thread count.
 TEST(ForwardBatch, EqualsEachSequenceAlone) {
-    for (const char* fixture : {"tests/fixtures/tiny", "tests/fixtures/tiny-f16", "tests/fixtures/tiny-q8"}) {
+    for (const char* fixture : {"tests/fixtures/tiny", "tests/fixtures/tiny-f16", "tests/fixtures/tiny-q8",
+                                "tests/fixtures/tiny-q4"}) {
         WeightFile weights(test::source_path(std::string(fixture) + "/model.bin"));
         const Model model(weights);
         for (size_t threads : {1u, 4u}) {

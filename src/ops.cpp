@@ -24,6 +24,11 @@ void set_num_threads(size_t n) {
 
 size_t num_threads() { return g_pool ? g_pool->size() : 1; }
 
+void parallel_for(size_t n, const std::function<void(size_t, size_t)>& fn) {
+    if (g_pool) g_pool->parallel_for(n, fn);
+    else fn(0, n);
+}
+
 // REVIEW(simd): SIMD = "single instruction, multiple data". A NEON register
 // holds 4 floats, and vfmaq_f32 multiplies 4 pairs and adds them to 4 running
 // sums in ONE instruction. Four independent accumulators (16 floats per
@@ -177,7 +182,9 @@ Matrix linear(const Matrix& x, WeightRef W, size_t out_features) {
         if (x.cols % kQ8Block != 0) throw std::runtime_error("linear: Q8_0 needs a multiple of 32 inputs");
         const size_t nb = x.cols / kQ8Block;
         std::vector<BlockQ8_0> xq(x.rows * nb);
-        for (size_t r = 0; r < x.rows; ++r) quantize_row_q8_0(x.row(r), x.cols, &xq[r * nb]);
+        parallel_for(x.rows, [&](size_t r_begin, size_t r_end) {
+            for (size_t r = r_begin; r < r_end; ++r) quantize_row_q8_0(x.row(r), x.cols, &xq[r * nb]);
+        });
         const BlockQ8_0* Wq = W.q8_0();
         auto work = [&](size_t j_begin, size_t j_end) {
             linear_q8_range(xq.data(), x.rows, nb, Wq, y, j_begin, j_end);
@@ -373,69 +380,89 @@ namespace {
 // REVIEW(int8-dot): vdotq_s32 multiplies 16 pairs of 8-bit integers and adds
 // each group of 4 products into one of 4 32-bit lanes: 16 multiply-adds in
 // one instruction, four times as many as a float32 FMA does. Integer sums are
-// exact, so the only rounding is in the per-block float scaling. Two float
-// accumulators (even and odd blocks) let consecutive blocks overlap.
+// exact, so the only rounding is in the per-block float scaling.
 //
-// R x C tile of int8 dot products. Each output is summed in exactly
-// dot_q8_0's order (even blocks into one float accumulator, odd blocks into
-// another, then the leftover block), so results equal dot_q8_0's bit for bit.
+// REVIEW(q8-order): The fixed order every Q8_0 output is summed in, by every
+// kernel (decode, prefill tiles, the scalar fallback):
+//   t_b = exact integer dot product of block b (any order: integers are exact)
+//   acc[b % 4] = acc[b % 4] + float(t_b) * (d_x * d_w)   (multiply, then add)
+//   result = (acc[0] + acc[1]) + (acc[2] + acc[3])
+// Because the order depends only on the block number, a token gets
+// bit-identical results in decode and in prefill. (This order, with the four
+// blocks' totals in one vector, also measured faster than per-lane sums.)
+
+int32_t block_isum(const BlockQ8_0& a, const BlockQ8_0& b) {
+    int32_t s = 0;
+    for (size_t k = 0; k < kQ8Block; ++k)
+        s += static_cast<int32_t>(a.qs[k]) * static_cast<int32_t>(b.qs[k]);
+    return s;
+}
+
+// Leftover blocks [i, nb) in scalar code, then the final fixed-order add.
+// Separate statements: the compiler may not fuse the multiply and the add.
 template <int R, int C>
-void q8_tile(const BlockQ8_0* const* xr, const BlockQ8_0* const* wr, size_t nb, float* const* yr,
-             size_t j) {
-    size_t i = 0;
-    float sum[R][C];
-#if defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
-    float32x4_t acc0[R][C], acc1[R][C];
-    for (int r = 0; r < R; ++r)
-        for (int c = 0; c < C; ++c) acc0[r][c] = acc1[r][c] = vdupq_n_f32(0.0f);
-    for (; i + 2 <= nb; i += 2) {
-        int8x16_t xa[R][4], wa[C][4];
-        float xd[R][2], wd[C][2];
-        for (int r = 0; r < R; ++r) {
-            const BlockQ8_0* b = xr[r] + i;
-            xa[r][0] = vld1q_s8(b[0].qs); xa[r][1] = vld1q_s8(b[0].qs + 16);
-            xa[r][2] = vld1q_s8(b[1].qs); xa[r][3] = vld1q_s8(b[1].qs + 16);
-            xd[r][0] = scale_of(b[0].d); xd[r][1] = scale_of(b[1].d);
-        }
-        for (int c = 0; c < C; ++c) {
-            const BlockQ8_0* b = wr[c] + i;
-            wa[c][0] = vld1q_s8(b[0].qs); wa[c][1] = vld1q_s8(b[0].qs + 16);
-            wa[c][2] = vld1q_s8(b[1].qs); wa[c][3] = vld1q_s8(b[1].qs + 16);
-            wd[c][0] = scale_of(b[0].d); wd[c][1] = scale_of(b[1].d);
-        }
-        for (int r = 0; r < R; ++r)
-            for (int c = 0; c < C; ++c) {
-                int32x4_t p0 = vdotq_s32(vdupq_n_s32(0), xa[r][0], wa[c][0]);
-                p0 = vdotq_s32(p0, xa[r][1], wa[c][1]);
-                int32x4_t p1 = vdotq_s32(vdupq_n_s32(0), xa[r][2], wa[c][2]);
-                p1 = vdotq_s32(p1, xa[r][3], wa[c][3]);
-                acc0[r][c] = vmlaq_n_f32(acc0[r][c], vcvtq_f32_s32(p0), xd[r][0] * wd[c][0]);
-                acc1[r][c] = vmlaq_n_f32(acc1[r][c], vcvtq_f32_s32(p1), xd[r][1] * wd[c][1]);
-            }
-    }
-    for (int r = 0; r < R; ++r)
-        for (int c = 0; c < C; ++c) sum[r][c] = vaddvq_f32(acc0[r][c]) + vaddvq_f32(acc1[r][c]);
-#else
-    for (int r = 0; r < R; ++r)
-        for (int c = 0; c < C; ++c) sum[r][c] = 0.0f;
-#endif
+void q8_finish(float (&acc)[R][C][4], size_t i, const BlockQ8_0* const* xr,
+               const BlockQ8_0* const* wr, size_t nb, float* const* yr, size_t j) {
     for (; i < nb; ++i)
         for (int r = 0; r < R; ++r)
             for (int c = 0; c < C; ++c) {
-                int32_t s = 0;
-                for (size_t k = 0; k < kQ8Block; ++k)
-                    s += static_cast<int32_t>(xr[r][i].qs[k]) * static_cast<int32_t>(wr[c][i].qs[k]);
-                sum[r][c] += static_cast<float>(s) * (scale_of(xr[r][i].d) * scale_of(wr[c][i].d));
+                const float scale = scale_of(xr[r][i].d) * scale_of(wr[c][i].d);
+                const float term = static_cast<float>(block_isum(xr[r][i], wr[c][i])) * scale;
+                acc[r][c][i % 4] = acc[r][c][i % 4] + term;
             }
     for (int r = 0; r < R; ++r)
-        for (int c = 0; c < C; ++c) yr[r][j + static_cast<size_t>(c)] = sum[r][c];
+        for (int c = 0; c < C; ++c) {
+            const float lo = acc[r][c][0] + acc[r][c][1];
+            const float hi = acc[r][c][2] + acc[r][c][3];
+            yr[r][j + static_cast<size_t>(c)] = lo + hi;
+        }
+}
+
+// R x C tile with vdotq_s32. Four blocks at a time: the four blocks' integer
+// totals land in one vector (lane m = block i + m), so one multiply-add
+// updates all four accumulators.
+template <int R, int C>
+void q8_tile(const BlockQ8_0* const* xr, const BlockQ8_0* const* wr, size_t nb, float* const* yr,
+             size_t j) {
+    float acc[R][C][4] = {};
+    size_t i = 0;
+#if defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+    float32x4_t A[R][C];
+    for (int r = 0; r < R; ++r)
+        for (int c = 0; c < C; ++c) A[r][c] = vdupq_n_f32(0.0f);
+    for (; i + 4 <= nb; i += 4) {
+        float32x4_t dx[R], dw[C];
+        for (int r = 0; r < R; ++r) {
+            const BlockQ8_0* b = xr[r] + i;
+            const float v[4] = {scale_of(b[0].d), scale_of(b[1].d), scale_of(b[2].d), scale_of(b[3].d)};
+            dx[r] = vld1q_f32(v);
+        }
+        for (int c = 0; c < C; ++c) {
+            const BlockQ8_0* b = wr[c] + i;
+            const float v[4] = {scale_of(b[0].d), scale_of(b[1].d), scale_of(b[2].d), scale_of(b[3].d)};
+            dw[c] = vld1q_f32(v);
+        }
+        for (int r = 0; r < R; ++r)
+            for (int c = 0; c < C; ++c) {
+                int32x4_t p[4];
+                for (int m = 0; m < 4; ++m) {
+                    const BlockQ8_0& a = xr[r][i + static_cast<size_t>(m)];
+                    const BlockQ8_0& b = wr[c][i + static_cast<size_t>(m)];
+                    p[m] = vdotq_s32(vdupq_n_s32(0), vld1q_s8(a.qs), vld1q_s8(b.qs));
+                    p[m] = vdotq_s32(p[m], vld1q_s8(a.qs + 16), vld1q_s8(b.qs + 16));
+                }
+                const int32x4_t t = vpaddq_s32(vpaddq_s32(p[0], p[1]), vpaddq_s32(p[2], p[3]));
+                A[r][c] = vmlaq_f32(A[r][c], vcvtq_f32_s32(t), vmulq_f32(dx[r], dw[c]));
+            }
+    }
+    for (int r = 0; r < R; ++r)
+        for (int c = 0; c < C; ++c) vst1q_f32(acc[r][c], A[r][c]);
+#endif
+    q8_finish<R, C>(acc, i, xr, wr, nb, yr, j);
 }
 
 }  // namespace
 
-// Same loop structure as the float linear_range: 2 x 2 tiles, a 2-row slice
-// of W stays in cache while all tokens pass over it; one token = one
-// dot_q8_0 per output.
 float dot_q8_0(const BlockQ8_0* a, const BlockQ8_0* b, size_t n_blocks) {
     float result = 0.0f;
     float* out[1] = {&result};

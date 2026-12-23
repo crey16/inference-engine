@@ -6,6 +6,7 @@
 #pragma once
 
 #include <cstddef>
+#include <functional>
 
 #include "tensor.h"
 #include "weights.h"
@@ -17,6 +18,10 @@ namespace engine {
 // by exactly one thread, in the same order.
 void set_num_threads(size_t n);
 size_t num_threads();
+
+// Runs fn(begin, end) over chunks of [0, n) on the thread pool (or inline with
+// one thread). Each index must be handled independently of the others.
+void parallel_for(size_t n, const std::function<void(size_t, size_t)>& fn);
 
 // A weight matrix in the file, float32 or float16. Non-owning.
 struct WeightRef {

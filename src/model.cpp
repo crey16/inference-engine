@@ -124,30 +124,36 @@ Matrix Model::attention(const Matrix& x, const Layer& layer, Matrix& k_cache, Ma
     const size_t group = n_heads / config_.n_kv_heads;
     const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
 
+    // REVIEW(parallel-heads): Heads are independent and each writes its own
+    // slice of `out`, so they are split across threads. Every value is still
+    // computed by one thread in the same order: results do not depend on the
+    // thread count. Each chunk of heads has its own scores buffer.
     Matrix out(T, config_.hidden_size);
-    std::vector<float> scores(start_pos + T);
-    for (size_t h = 0; h < n_heads; ++h) {
-        const size_t kv_h = h / group;
-        for (size_t t = 0; t < T; ++t) {
-            const size_t pos = start_pos + t;
-            const float* q_vec = q.row(t) + h * hd;
+    parallel_for(n_heads, [&](size_t h_begin, size_t h_end) {
+        std::vector<float> scores(start_pos + T);
+        for (size_t h = h_begin; h < h_end; ++h) {
+            const size_t kv_h = h / group;
+            for (size_t t = 0; t < T; ++t) {
+                const size_t pos = start_pos + t;
+                const float* q_vec = q.row(t) + h * hd;
 
-            // REVIEW(causal-mask): s only runs up to pos. A token may look at
-            // itself and at earlier tokens, never at later ones. That is what
-            // makes the model usable for generation, and it is also why
-            // earlier tokens' keys and values never change when a token is
-            // appended, which is what makes the KV cache valid.
-            for (size_t s = 0; s <= pos; ++s)
-                scores[s] = dot(q_vec, k_cache.row(s) + kv_h * hd, hd) * scale;
-            softmax(scores.data(), pos + 1);
+                // REVIEW(causal-mask): s only runs up to pos. A token may look at
+                // itself and at earlier tokens, never at later ones. That is what
+                // makes the model usable for generation, and it is also why
+                // earlier tokens' keys and values never change when a token is
+                // appended, which is what makes the KV cache valid.
+                for (size_t s = 0; s <= pos; ++s)
+                    scores[s] = dot(q_vec, k_cache.row(s) + kv_h * hd, hd) * scale;
+                softmax(scores.data(), pos + 1);
 
-            float* out_vec = out.row(t) + h * hd;
-            for (size_t s = 0; s <= pos; ++s) {
-                const float* v_vec = v_cache.row(s) + kv_h * hd;
-                for (size_t i = 0; i < hd; ++i) out_vec[i] += scores[s] * v_vec[i];
+                float* out_vec = out.row(t) + h * hd;
+                for (size_t s = 0; s <= pos; ++s) {
+                    const float* v_vec = v_cache.row(s) + kv_h * hd;
+                    for (size_t i = 0; i < hd; ++i) out_vec[i] += scores[s] * v_vec[i];
+                }
             }
         }
-    }
+    });
     return linear(out, layer.o_proj, config_.hidden_size);
 }
 

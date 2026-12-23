@@ -77,8 +77,8 @@ TEST(Float16Models, MatchPyTorchReference) {
 // value to the next step, and layer 1 alone then differs by ~0.04 (measured,
 // docs/int8.md). The tiny model checks the arithmetic exactly; here the
 // quality against float32 is checked, as quantization is usually evaluated.
-// Measured 2026-12-23: 135M KL 0.0050, top-1 96.8%, perplexity +0.9%;
-// 1.7B KL 0.0021, top-1 97.2%, +0.5% (PyTorch on the same Q8_0 function:
+// Measured 2026-12-23: 135M KL 0.0050, top-1 98.0%, perplexity +0.8%;
+// 1.7B KL 0.0021, top-1 97.4%, -0.03% (PyTorch on the same Q8_0 function:
 // KL 0.0050 / 0.0021, top-1 97.1% / 97.2%).
 TEST(Q8Models, QualityCloseToFloat32) {
     size_t checked = 0;

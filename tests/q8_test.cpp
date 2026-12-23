@@ -102,27 +102,33 @@ TEST(DotQ8, MatchesExactBlockSum) {
 }
 
 // linear() with Q8_0 weights: each output is exactly dot_q8_0 of the
-// quantized input row and the weight row, for any number of rows and threads.
+// quantized input row and the weight row, for any number of rows and threads,
+// and block counts with and without leftovers (the main loop takes 4 blocks;
+// REVIEW(q8-order) in ops.cpp).
 TEST(LinearQ8, EqualsQuantizedDotExactly) {
     std::mt19937 rng(7);
-    const size_t in = 96, out = 13;
-    std::vector<BlockQ8_0> w;
-    for (size_t j = 0; j < out; ++j) {
-        const std::vector<BlockQ8_0> row = quantize(random_values(in, rng, 0.1f));
-        w.insert(w.end(), row.begin(), row.end());
-    }
-    for (size_t rows : {1u, 2u, 5u}) {
-        Matrix x(rows, in);
-        x.data = random_values(rows * in, rng);
-        for (size_t threads : {1u, 3u}) {
-            set_num_threads(threads);
-            const Matrix y = linear(x, WeightRef(w.data()), out);
-            for (size_t r = 0; r < rows; ++r) {
-                const std::vector<BlockQ8_0> xq =
-                    quantize(std::vector<float>(x.row(r), x.row(r) + in));
-                for (size_t j = 0; j < out; ++j)
-                    ASSERT_EQ(y.row(r)[j], dot_q8_0(xq.data(), &w[j * (in / 32)], in / 32))
-                        << rows << " rows, " << threads << " threads, r" << r << " j" << j;
+    const size_t out = 13;
+    for (size_t nb : {1u, 3u, 4u, 7u, 18u}) {
+        const size_t in = nb * 32;
+        std::vector<BlockQ8_0> w;
+        for (size_t j = 0; j < out; ++j) {
+            const std::vector<BlockQ8_0> row = quantize(random_values(in, rng, 0.1f));
+            w.insert(w.end(), row.begin(), row.end());
+        }
+        for (size_t rows : {1u, 2u, 5u}) {
+            Matrix x(rows, in);
+            x.data = random_values(rows * in, rng);
+            for (size_t threads : {1u, 3u}) {
+                set_num_threads(threads);
+                const Matrix y = linear(x, WeightRef(w.data()), out);
+                for (size_t r = 0; r < rows; ++r) {
+                    const std::vector<BlockQ8_0> xq =
+                        quantize(std::vector<float>(x.row(r), x.row(r) + in));
+                    for (size_t j = 0; j < out; ++j)
+                        ASSERT_EQ(y.row(r)[j], dot_q8_0(xq.data(), &w[j * nb], nb))
+                            << nb << " blocks, " << rows << " rows, " << threads
+                            << " threads, r" << r << " j" << j;
+                }
             }
         }
     }

@@ -36,9 +36,13 @@ Then the models (downloads again, about 3.7 GB; or copy `models/` over from the 
 python3 -m venv .venv && source .venv/bin/activate && pip install -r tools/requirements.txt
 python tools/export_weights.py --model HuggingFaceTB/SmolLM2-135M --out models/smollm2-135m
 python tools/convert_model.py --in models/smollm2-135m --out models/smollm2-135m-f16
+python tools/convert_model.py --in models/smollm2-135m --out models/smollm2-135m-q8 --q8
+python tools/convert_model.py --in models/smollm2-135m --out models/smollm2-135m-q4 --q4
 ```
-(The same two lines with `HuggingFaceTB/SmolLM2-1.7B-Instruct` for the large model.) Then
-`ctest --test-dir build` (all tests) and `engine verify` should pass as on the Mac.
+(The same lines with `HuggingFaceTB/SmolLM2-1.7B-Instruct` / `models/smollm2-1.7b-instruct`
+for the large model; the slow tests expect all of these directories.) Then
+`ctest --test-dir build` (all tests) and `engine verify` should pass as on the Mac. The 8-bit
+and 4-bit kernels also have scalar fallbacks, so the x86 build checks them too.
 
 ## 4. Useful facts
 - RTX 3070: Ampere, compute capability **8.6** (`CMAKE_CUDA_ARCHITECTURES=86`), 8 GB GDDR6,

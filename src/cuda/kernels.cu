@@ -182,38 +182,49 @@ __global__ void matvec_kernel(const float* x, const WT* W, float* y, int in, int
 // that brings its largest value near 2^14: float16 overflows at 65,504, and
 // very small numbers lose digits. Powers of two scale without any rounding.
 //
-// REVIEW(tiled-matmul): A warp computes 16 outputs for 64 tokens. Each weight
-// it reads is used for 64 tokens, so prefill needs 1/64 of the memory traffic
+// REVIEW(tiled-matmul): A warp computes 16 outputs for 32 tokens. Each weight
+// it reads is used for 32 tokens, so prefill needs 1/32 of the memory traffic
 // per token that decode needs, and arithmetic becomes the limit instead. The 8
 // warps of a block work on the same 64 tokens, so after one of them has read a
 // tile of tokens the others find it in the SM's cache.
 // ---------------------------------------------------------------------------
 constexpr int kTile = 16;                  // tensor-core tile side
-constexpr int kTileRows = 64;              // tokens per block
+constexpr int kTileRows = 32;              // tokens per block (a multiple of 16)
 constexpr int kTileOuts = kTile * kWarps;  // outputs per block
 constexpr int kStripSteps = 16;            // steps of 16 inputs per strip
 
+// REVIEW(packed-tiles): Where the split values go. In an ordinary row-major
+// matrix the 16 rows of a tile are far apart, so loading one tile touches 16
+// cache lines; the loads, not the multiplications, were the limit. Here each
+// tile's 256 values are stored together (4 cache lines), its lo part right
+// after its hi part. Returns the index of the hi value of (row, col).
+__device__ __forceinline__ size_t packed_index(int row, int col, int cols) {
+    const size_t tile = static_cast<size_t>(row / kTile) * (cols / kTile) + col / kTile;
+    return tile * 2 * kTile * kTile + row % kTile * kTile + col % kTile;
+}
+
 // Splits row r of x (one block per row) into hi and lo, scaled by scales[r].
 // Rows from `rows` on, which fill up the last tile, become zero.
-__global__ void split_kernel(const float* x, __half* hi, __half* lo, float* scales, int rows, int cols) {
+__global__ void split_kernel(const float* x, __half* packed, float* scales, int rows, int cols) {
     __shared__ float scratch[kWarps];
     const int row = blockIdx.x;
-    const size_t at = static_cast<size_t>(row) * cols;
-    if (row >= rows) {
-        for (int i = threadIdx.x; i < cols; i += kBlock) hi[at + i] = lo[at + i] = __float2half(0.0f);
-        return;
+    const float* in = x + static_cast<size_t>(row) * cols;
+    const bool real = row < rows;
+    float scale = 1.0f;
+    if (real) {
+        float m = 0.0f;
+        for (int i = threadIdx.x; i < cols; i += kBlock) m = fmaxf(m, fabsf(in[i]));
+        m = block_reduce(m, scratch, Max{});
+        if (m > 0.0f && isfinite(m)) scale = exp2f(fminf(13.0f - floorf(log2f(m)), 120.0f));
+        if (threadIdx.x == 0) scales[row] = scale;
     }
-    float m = 0.0f;
-    for (int i = threadIdx.x; i < cols; i += kBlock) m = fmaxf(m, fabsf(x[at + i]));
-    m = block_reduce(m, scratch, Max{});
-    const float scale = m > 0.0f && isfinite(m) ? exp2f(fminf(13.0f - floorf(log2f(m)), 120.0f)) : 1.0f;
     for (int i = threadIdx.x; i < cols; i += kBlock) {
-        const float scaled = x[at + i] * scale;
-        const __half h = __float2half(scaled);
-        hi[at + i] = h;
-        lo[at + i] = __float2half(scaled - __half2float(h));
+        const float scaled = real ? in[i] * scale : 0.0f;
+        const __half hi = __float2half(scaled);
+        const size_t at = packed_index(row, i, cols);
+        packed[at] = hi;
+        packed[at + kTile * kTile] = __float2half(scaled - __half2float(hi));
     }
-    if (threadIdx.x == 0) scales[row] = scale;
 }
 
 // REVIEW(truncated-sums): The tensor core's running float32 sum is rounded
@@ -223,7 +234,7 @@ __global__ void split_kernel(const float* x, __half* hi, __half* lo, float* scal
 // up by ordinary float32 additions, whose errors go both ways and mostly
 // cancel. Adding in two levels (steps into a strip, strips into the total)
 // keeps the chains short, which also limits the error.
-__global__ void tensor_core_kernel(const __half* hi, const __half* lo, const __half* W, float* y,
+__global__ void tensor_core_kernel(const __half* packed, const __half* W, float* y,
                                    const float* scales, int rows, int in, int out) {
     namespace wmma = nvcuda::wmma;
     using Sums = wmma::fragment<wmma::accumulator, kTile, kTile, kTile, float>;
@@ -248,13 +259,13 @@ __global__ void tensor_core_kernel(const __half* hi, const __half* lo, const __h
         wmma::load_matrix_sync(w, W + static_cast<size_t>(out0) * in + k, in);
         const bool strip_ends = (k / kTile) % kStripSteps == kStripSteps - 1 || k + kTile >= in;
         for (int t = 0; t < n_tiles; ++t) {
-            const size_t at = static_cast<size_t>(row0 + t * kTile) * in + k;
+            const __half* tile = packed + packed_index(row0 + t * kTile, k, in);
             Tokens a;
             Sums part;
             wmma::fill_fragment(part, 0.0f);
-            wmma::load_matrix_sync(a, lo + at, in);  // the small terms first
+            wmma::load_matrix_sync(a, tile + kTile * kTile, kTile);  // lo: the small terms first
             wmma::mma_sync(part, a, w, part);
-            wmma::load_matrix_sync(a, hi + at, in);
+            wmma::load_matrix_sync(a, tile, kTile);                  // hi
             wmma::mma_sync(part, a, w, part);
             for (int i = 0; i < part.num_elements; ++i) {
                 strip[t].x[i] += part.x[i];
@@ -430,12 +441,11 @@ void linear_tensor_cores(const float* x, const uint16_t* W, float* y, void* scra
     if (in % kTile != 0 || out % kTile != 0)
         throw std::runtime_error("CUDA linear: tensor cores need multiples of 16");
     const int padded = div_up(rows, kTile) * kTile;
-    __half* hi = static_cast<__half*>(scratch);
-    __half* lo = hi + static_cast<size_t>(padded) * in;
-    float* scales = reinterpret_cast<float*>(lo + static_cast<size_t>(padded) * in);
-    split_kernel<<<padded, kBlock, 0, stream>>>(x, hi, lo, scales, rows, in);
+    __half* packed = static_cast<__half*>(scratch);
+    float* scales = reinterpret_cast<float*>(packed + 2 * static_cast<size_t>(padded) * in);
+    split_kernel<<<padded, kBlock, 0, stream>>>(x, packed, scales, rows, in);
     const dim3 grid(div_up(out, kTileOuts), div_up(rows, kTileRows));
-    tensor_core_kernel<<<grid, kBlock, 0, stream>>>(hi, lo, reinterpret_cast<const __half*>(W), y,
+    tensor_core_kernel<<<grid, kBlock, 0, stream>>>(packed, reinterpret_cast<const __half*>(W), y,
                                                     scales, rows, in, out);
     check(cudaGetLastError(), "linear (tensor cores)");
 }

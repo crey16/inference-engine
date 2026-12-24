@@ -62,6 +62,17 @@ for the large model; the slow tests expect all of these directories.) Then
 `ctest --test-dir build` (all tests) and `engine verify` should pass as on the Mac. The 8-bit
 and 4-bit kernels also have scalar fallbacks, so the x86 build checks them too.
 
+**Memory.** The model files stay in Linux's file cache, which Windows sees as used memory. With 16 GB,
+run the 1.7B CPU tests one at a time under a limit that also counts cached files (slower, since
+weights are read from disk again, but Windows keeps its memory):
+```sh
+sudo systemd-run --wait --pipe --uid=$(id -u) -p MemoryMax=5G -p WorkingDirectory=$PWD \
+    build/engine_real_model_test --gtest_filter='Q8Models.*'
+echo 1 | sudo tee /proc/sys/vm/drop_caches     # give the cache back at any time
+```
+`engine verify` is for float32 and float16 models. Real 8-bit and 4-bit models fail it by design
+(`docs/int8.md`); check those with `engine compare <float32 model> <quantized model> <text>`.
+
 ## 4. Useful facts
 - RTX 3070: Ampere, compute capability **8.6** (`CMAKE_CUDA_ARCHITECTURES=86`), 8 GB GDDR6,
   about **448 GB/s** memory bandwidth, 46 streaming multiprocessors.

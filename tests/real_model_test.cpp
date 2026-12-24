@@ -27,7 +27,7 @@ TEST(SmolLM2_135M, MatchesPyTorchReference) {
 
     WeightFile weights(model_path);
     WeightFile reference(ref_path);
-    Model model(weights);
+    Model model(weights, test::backend());
     const VerifyReport report = verify(model, reference, kGreedyTokens);
     EXPECT_TRUE(report.passed(kLogitTolerance)) << format_report(report);
 }
@@ -38,14 +38,20 @@ TEST(SmolLM2_1_7B_Instruct, MatchesPyTorchReference) {
     const std::string dir = test::source_path("models/smollm2-1.7b-instruct");
     if (!std::filesystem::exists(dir + "/model.bin") || !std::filesystem::exists(dir + "/reference.bin"))
         GTEST_SKIP() << "models/smollm2-1.7b-instruct not exported; see tools/export_weights.py";
-    WeightFile weights(dir + "/model.bin");
-    WeightFile reference(dir + "/reference.bin");
-    Model model(weights);
-    const VerifyReport report = verify(model, reference, kGreedyTokens);
-    EXPECT_TRUE(report.passed(kLogitTolerance)) << format_report(report);
+    // On the GPU the float32 model does not fit (6.85 GB of weights, 8 GB card):
+    // the check against PyTorch is then Float16Models', and the chat uses it too.
+    if (!test::on_gpu()) {
+        WeightFile weights(dir + "/model.bin");
+        WeightFile reference(dir + "/reference.bin");
+        Model model(weights);
+        const VerifyReport report = verify(model, reference, kGreedyTokens);
+        EXPECT_TRUE(report.passed(kLogitTolerance)) << format_report(report);
+    } else if (!std::filesystem::exists(dir + "-f16/model.bin")) {
+        GTEST_SKIP() << "the GPU needs the float16 model; see tools/convert_model.py";
+    }
 
     // The chat format end to end: the reply ends at <|im_end|>.
-    const Engine eng(dir);
+    const Engine eng(test::on_gpu() ? dir + "-f16" : dir, test::backend());
     GenerateRequest req;
     req.messages = {{"user", "What is the capital of France? Answer in one word."}};
     req.max_tokens = 20;
@@ -64,7 +70,7 @@ TEST(Float16Models, MatchPyTorchReference) {
         WeightFile weights(dir + "/model.bin");
         WeightFile reference(dir + "/reference.bin");
         EXPECT_EQ(weights.get("model.embed_tokens.weight").dtype, DType::F16) << name;
-        Model model(weights);
+        Model model(weights, test::backend());
         const VerifyReport report = verify(model, reference, kGreedyTokens);
         EXPECT_TRUE(report.passed(kLogitTolerance)) << name << "\n" << format_report(report);
         ++checked;
@@ -81,6 +87,7 @@ TEST(Float16Models, MatchPyTorchReference) {
 // 1.7B KL 0.0021, top-1 97.4%, -0.03% (PyTorch on the same Q8_0 function:
 // KL 0.0050 / 0.0021, top-1 97.1% / 97.2%).
 TEST(Q8Models, QualityCloseToFloat32) {
+    if (test::on_gpu()) GTEST_SKIP() << "the CUDA backend has no 8-bit kernels";
     size_t checked = 0;
     for (const char* name : {"models/smollm2-135m", "models/smollm2-1.7b-instruct"}) {
         const std::string f32 = test::source_path(name);
@@ -110,7 +117,7 @@ TEST(SmolLM2_135M, EngineApiMatchesPyTorchGreedy) {
     if (!std::filesystem::exists(dir + "/model.bin") || !std::filesystem::exists(dir + "/tokenizer.bin"))
         GTEST_SKIP() << "models/smollm2-135m not exported; see tools/export_weights.py";
 
-    const Engine eng(dir);
+    const Engine eng(dir, test::backend());
     WeightFile reference(dir + "/reference.bin");
     for (size_t i = 0; reference.contains("prompt" + std::to_string(i) + "/input_ids"); ++i) {
         const std::string p = "prompt" + std::to_string(i) + "/";
@@ -153,7 +160,7 @@ TEST(SmolLM2_135M, ConstrainedOutputMatchesHuggingFace) {
     const std::string dir = test::source_path("models/smollm2-135m");
     if (!std::filesystem::exists(dir + "/model.bin"))
         GTEST_SKIP() << "models/smollm2-135m not exported; see tools/export_weights.py";
-    const Engine eng(dir);
+    const Engine eng(dir, test::backend());
     std::ifstream in(test::source_path("tests/fixtures/smollm2-135m-constraint.tsv"));
     ASSERT_TRUE(in);
     std::string line;

@@ -20,7 +20,7 @@ using namespace engine;
 namespace {
 
 const Engine& tiny_engine() {
-    static const Engine eng(test::kTinyModel, test::kTokenizer);
+    static const Engine eng(test::kTinyModel, test::kTokenizer, test::backend());
     return eng;
 }
 

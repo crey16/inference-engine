@@ -96,10 +96,19 @@ if(ENGINE_BUILD_TESTS)
   target_link_libraries(engine_tests PRIVATE engine_core GTest::gtest_main)
   target_compile_definitions(engine_tests PRIVATE ENGINE_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
   gtest_discover_tests(engine_tests)
+  if(ENGINE_CUDA)  # the suites that do not depend on the device, again on the GPU
+    gtest_discover_tests(engine_tests TEST_PREFIX "gpu/" TEST_LIST gpu_tests
+      TEST_FILTER "EngineApi.*:ConstrainedEngine.*:GenerateBatch.*:SchedulerTest.*:PrefixCacheTest.*:ServerE2E.*"
+      PROPERTIES ENVIRONMENT "ENGINE_TEST_DEVICE=cuda")
+  endif()
 
   # Slow test: the real SmolLM2-135M (skips itself if models/ is absent).
   add_executable(engine_real_model_test tests/real_model_test.cpp)
   target_link_libraries(engine_real_model_test PRIVATE engine_core GTest::gtest_main)
   target_compile_definitions(engine_real_model_test PRIVATE ENGINE_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
   gtest_discover_tests(engine_real_model_test PROPERTIES LABELS slow)
+  if(ENGINE_CUDA)
+    gtest_discover_tests(engine_real_model_test TEST_PREFIX "gpu/" TEST_LIST gpu_real_model_tests
+      PROPERTIES LABELS slow ENVIRONMENT "ENGINE_TEST_DEVICE=cuda")
+  endif()
 endif()

@@ -33,7 +33,7 @@ std::vector<std::string> split(const std::string& s, char sep) {
 }
 
 const Engine& tiny_engine() {
-    static const Engine eng(test::kTinyModel, test::kTokenizer);
+    static const Engine eng(test::kTinyModel, test::kTokenizer, test::backend());
     return eng;
 }
 

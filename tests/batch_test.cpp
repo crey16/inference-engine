@@ -29,7 +29,7 @@ std::vector<int32_t> tokens(size_t n, int32_t seed) {
 }
 
 const Engine& tiny_engine() {
-    static const Engine eng(test::kTinyModel, test::kTokenizer);
+    static const Engine eng(test::kTinyModel, test::kTokenizer, test::backend());
     return eng;
 }
 
@@ -311,7 +311,7 @@ std::vector<GenerateRequest> shared_prefix_requests() {
 
 // Reusing cached prefixes changes nothing but the time.
 TEST(PrefixCacheTest, ResultsIdenticalToNoCache) {
-    Engine cached(test::kTinyModel, test::kTokenizer);
+    Engine cached(test::kTinyModel, test::kTokenizer, test::backend());
     cached.enable_prefix_cache(64u << 20);
     const std::vector<GenerateRequest> reqs = shared_prefix_requests();
     const std::vector<size_t> expected_reuse = {0, 12, 11, 6, 0};
@@ -333,7 +333,7 @@ TEST(PrefixCacheTest, ResultsIdenticalToNoCache) {
 }
 
 TEST(PrefixCacheTest, StaysWithinItsMemoryLimit) {
-    Engine cached(test::kTinyModel, test::kTokenizer);
+    Engine cached(test::kTinyModel, test::kTokenizer, test::backend());
     // Room for about 40 positions of the tiny model.
     const size_t per_token = KVCache(cached.model().config(), 1).bytes();
     cached.enable_prefix_cache(40 * per_token);

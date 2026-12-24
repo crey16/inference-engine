@@ -12,6 +12,7 @@ one command and finish in well under a second (excluding the real-model test).
 | Unit: math ops | `tests/ops_test.cpp` | values worked out by hand; mathematical properties | ms |
 | Unit: loader | `tests/weights_test.cpp` | the tiny fixture's known config; error cases | ms |
 | Integration: tiny model | `tests/model_test.cpp` | PyTorch reference in `tests/fixtures/tiny/` | ~10 ms |
+| CUDA: each operation, then tiny models | `tests/cuda_test.cpp` | the CPU backend; double precision; PyTorch reference | ~5 s |
 | Integration: real model | `tests/real_model_test.cpp` | PyTorch reference for SmolLM2-135M | ~15 s |
 
 The tiny fixture is a random model with the real architecture (including grouped-query
@@ -52,6 +53,27 @@ ctest --test-dir build                 # everything
 ctest --test-dir build -LE slow        # skip the real-model test
 ./build/engine_tests --gtest_filter='Rope.*'   # one group, with full output
 ```
+
+## On the GPU
+A CUDA build (`-DENGINE_CUDA=ON`) runs the engine, constraint, batching, prefix-cache, server and
+real-model suites twice: on the CPU, and with `ENGINE_TEST_DEVICE=cuda` as `gpu/...`.
+```sh
+ctest --test-dir build-cuda -R 'gpu/|Cuda' -LE slow
+```
+Twelve mistakes put into the CUDA code on purpose (2026-12-24) were all caught:
+
+| Bug introduced | Caught by (among others) |
+|---|---|
+| wrong token row, wrong gate sign, wrong rotation sign | the test of that operation |
+| RMSNorm without epsilon | `TinyModelsMatchPyTorch`; `Cuda.RmsNorm` after a fix (below) |
+| one step missing in a warp reduction | `Cuda.Linear`, `RmsNorm`, `Attention` |
+| attention sees one token too many; wrong key/value head; values not stored | `Cuda.Attention` |
+| input's low half dropped; rows not scaled | `LinearKeepsAccuracyAtAnyScale` |
+| replayed step keeps old inputs; recording's context limit too small | `ReplayedStepsMatchTheCpu` |
+
+The missing epsilon produces NaN, which `Cuda.RmsNorm` did not notice at first: a loop keeping the
+largest difference can overwrite NaN with the next number. `max_abs_diff` now stops at the first
+NaN, for `engine verify` too.
 
 ## Tooling
 GoogleTest 1.17.0, downloaded by CMake's FetchContent at configure time and pinned by

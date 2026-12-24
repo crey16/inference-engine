@@ -1,7 +1,7 @@
 # inference-engine
 
-An LLM inference engine written from scratch in C++17: about 2,500 lines, no ML or math
-libraries. It loads Llama-architecture models ([SmolLM2](https://huggingface.co/HuggingFaceTB/SmolLM2-135M)
+An LLM inference engine written from scratch in C++17 and CUDA: about 6,300 lines, no ML
+or math libraries. It loads Llama-architecture models ([SmolLM2](https://huggingface.co/HuggingFaceTB/SmolLM2-135M)
 135M and 1.7B-Instruct), tokenizes text, and generates with a KV cache, a multithreaded SIMD
 matrix multiply, temperature / top-k / top-p sampling, a chat format, and constrained output
 (answer with exactly one of a list of choices).
@@ -64,7 +64,11 @@ higher numbers for both engines, e.g. 258 versus 195 decode at 6 threads on 2026
 - **Prefix cache:** requests that share a prompt start reuse its keys and values (exact same
   output): 4 short-answer chat requests 1.2 s -> 0.69 s, 0.13 s when prompts repeat. See
   [`docs/prefix-cache.md`](docs/prefix-cache.md).
-- Numbers vary by a few percent between runs; full tables, ranges and method in
+- **NVIDIA GPU** (`--device cuda`, hand-written CUDA kernels, no cuBLAS): on an RTX 3070 with
+  float16 weights, decode 76 tokens/s on 1.7B (llama.cpp: 64-75) and 464 on 135M (394-422).
+  Prefill 3,003 tokens/s on 1.7B, slower than llama.cpp's 6,097-9,609; it keeps twice the input
+  precision. Same greedy output as PyTorch. See [`docs/cuda.md`](docs/cuda.md).
+- CPU numbers vary by a few percent between runs; full tables, ranges and method in
   [`docs/benchmarks.md`](docs/benchmarks.md). Reproduce with `tools/bench_vs_llamacpp.sh`.
 
 ### How it got there
@@ -109,7 +113,7 @@ text ──► tokenizer ──► token ids ──► forward pass (30 layers) 
 | Float16 weights | Weight matrices stored as half precision, widened to float32 with NEON as they are read; converter verifies against PyTorch | [float16](docs/float16.md) |
 | Constrained output | Answer with exactly one of a list of strings: a token trie masks the logits at each step; matches Hugging Face's `prefix_allowed_tokens_fn` | [constrained-output](docs/constrained-output.md) |
 
-All heavy math goes through one small interface (`src/ops.h`), so faster or GPU versions can
+All heavy math goes through one small interface (`src/backend.h`), so faster or GPU versions can
 replace it without touching the model code.
 
 ## Correctness
@@ -165,7 +169,7 @@ python tools/convert_model.py --in models/smollm2-135m --out models/smollm2-135m
 python tools/convert_model.py --in models/smollm2-135m --out models/smollm2-135m-q4 --q4
 
 # Build and test
-cmake -S . -B build && cmake --build build
+cmake -S . -B build && cmake --build build          # add -DENGINE_CUDA=ON for NVIDIA GPUs
 ctest --test-dir build             # add -LE slow to skip the real-model test
 
 # Run
@@ -194,14 +198,15 @@ Threads default to the number of performance cores; override with `--threads N`.
 
 ## Next
 
-- **CUDA** versions of the hot operations (float16 weights), verified against the CPU.
+- GPU: faster prefill, and 8-bit weights.
 - Faster prefill for quantized weights (repacking weights at load, as llama.cpp does).
 
 ## Layout
 
 | Path | What |
 |---|---|
-| `src/` | The engine: `engine` (public API), `scheduler` (continuous batching), `server` / `http` / `json` (HTTP API), `chat`, `constraint`, `weights`, `model`, `ops`, `thread_pool`, `tokenizer`, `unicode`, `sampler`, `verify`, `main` |
+| `src/` | The engine: `engine` (public API), `scheduler` (continuous batching), `server` / `http` / `json` (HTTP API), `chat`, `constraint`, `weights`, `model`, `backend` (CPU or GPU), `ops`, `thread_pool`, `tokenizer`, `unicode`, `sampler`, `verify`, `main` |
+| `src/cuda/` | The CUDA backend and its kernels (built with `-DENGINE_CUDA=ON`) |
 | `tests/` | GoogleTest suites and fixtures (a tiny random model, the SmolLM2 tokenizer with test cases) |
 | `tools/export_weights.py` | Hugging Face model to `model.bin`, `reference.bin`, `tokenizer.bin` |
 | `tools/export_tokenizer.py` | `tokenizer.json` to `tokenizer.bin`, plus tokenizer test cases |

@@ -218,7 +218,8 @@ TEST(Cuda, Attention) {
     for (const Case& c : {Case{9, 3, 64, {{0, 1}}}, Case{9, 3, 64, {{0, 20}}}, Case{32, 32, 64, {{700, 1}}},
                           Case{4, 2, 16, {{3, 5}, {0, 1}, {300, 2}}}, Case{2, 1, 128, {{8, 9}}},
                           Case{1, 1, 6, {{40, 3}}}, Case{3, 3, 64, {{1023, 1}, {1024, 1}}},
-                          Case{2, 2, 64, {{8190, 1}}}}) {
+                          Case{2, 2, 64, {{8190, 1}}},
+                          Case{2, 2, 64, {{4000, 6}}}}) {  // too long for groups of 4 tokens
         const size_t layers = 2, layer = 1;  // layer 0's caches must stay untouched
         Backend* const backends[] = {cpu_backend().get(), gpu().get()};
         Matrix out[2];
@@ -254,6 +255,25 @@ TEST(Cuda, Attention) {
         expect_close(out[1], out[0], 3e-5f);
         for (size_t i = 0; i < stored[0].size(); ++i) EXPECT_EQ(stored[1][i].data, stored[0][i].data) << i;
     }
+}
+
+// Scores 200 apart, the newest token's the largest: every token attends only to
+// itself, so its output is its own value. If the maximum missed the newest
+// token, exp(200) would overflow.
+TEST(Cuda, AttentionWithFarApartScores) {
+    const size_t n = 6, hd = 64;
+    Matrix q(n, hd), k(n, hd);
+    const Matrix v = random_matrix(n, hd, 21);
+    for (size_t t = 0; t < n; ++t)
+        for (size_t j = 0; j < hd; ++j) q.row(t)[j] = 5.0f, k.row(t)[j] = 5.0f * float(t + 1);
+    StepInputs in;
+    in.items.push_back({0, n, 0});
+    for (size_t t = 0; t < n; ++t) in.positions.push_back(int32_t(t));
+    in.ids.assign(n, 0);
+    Backend& b = *gpu();
+    in.caches.push_back({b.alloc(n, hd), b.alloc(n, hd)});
+    const Matrix out = b.download(b.attention(to(b, q), to(b, k), to(b, v), in, 0, {1, 1, hd}));
+    expect_close(out, v, 1e-6f);
 }
 
 TEST(CudaModel, TinyModelsMatchPyTorch) {

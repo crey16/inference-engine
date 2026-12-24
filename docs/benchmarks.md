@@ -202,3 +202,9 @@ decode 392 versus 2555-3644 / 467. GGUFs made locally with
 Side by side with the 2x2 build (details in `docs/int4.md`): 1.7B Q4_0 prefill +11-20%, Q8_0
 about +5%, 135M Q8_0 +40% at 8 threads; decode unchanged. Noisy runs on a warm machine.
 
+## 2026-12-24: CUDA backend against llama.cpp (RTX 3070)
+Machine: RTX 3070 (8 GB), Ryzen 5 3600, Windows 10 with WSL2, CUDA 13.1. Results, kernel measurements and
+discussion are in [`cuda.md`](cuda.md). For the GGUF files use the converter above with `--outtype f16`. Then:
+```sh
+tools/bench_cuda.sh models/smollm2-1.7b-instruct-f16 models/gguf/smollm2-1.7b-instruct-f16.gguf 512 128 3
+```

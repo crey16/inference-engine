@@ -32,7 +32,7 @@ constexpr int kBlock = 256;               // threads per block
 constexpr int kWarps = kBlock / kWarp;
 
 template <typename T>
-__host__ __device__ T div_up(T a, T b) { return (a + b - 1) / b; }
+__host__ __device__ constexpr T div_up(T a, T b) { return (a + b - 1) / b; }
 
 __device__ __forceinline__ float to_f32(float v) { return v; }
 __device__ __forceinline__ float to_f32(uint16_t v) {
@@ -182,21 +182,19 @@ __global__ void matvec_kernel(const float* x, const WT* W, float* y, int in, int
 // that brings its largest value near 2^14: float16 overflows at 65,504, and
 // very small numbers lose digits. Powers of two scale without any rounding.
 //
-// REVIEW(tiled-matmul): A warp computes 16 outputs for 32 tokens. Each weight
-// it reads is used for 32 tokens, so prefill needs 1/32 of the memory traffic
-// per token that decode needs, and arithmetic becomes the limit instead. The 8
-// warps of a block work on the same 64 tokens, so after one of them has read a
-// tile of tokens the others find it in the SM's cache.
+// REVIEW(tiled-matmul): A block computes 64 outputs for 64 tokens, 32 inputs at
+// a time. The weights and inputs for one such stage go into shared memory once,
+// and every warp uses them from there: warp w computes 16 outputs for all 64
+// tokens. So each weight read from GPU memory is used 64 times, and arithmetic,
+// not memory, is the limit.
 // ---------------------------------------------------------------------------
-constexpr int kTile = 16;                  // tensor-core tile side
-// REVIEW(occupancy): Why 32 tokens and not 64 or 128? Every thread keeps its
-// running sums in registers, and a processor (SM) has a fixed number of them to
-// share out. More tokens per block = more sums per thread = fewer blocks at
-// once = nothing else to work on while a load is under way. With too few
-// tokens the weights are read too often. Measured in docs/cuda.md.
-constexpr int kTileRows = 32;              // tokens per block (a multiple of 16)
-constexpr int kTileOuts = kTile * kWarps;  // outputs per block
-constexpr int kStripSteps = 16;            // steps of 16 inputs per strip
+constexpr int kTile = 16;         // tensor-core tile side
+constexpr int kTokenTiles = 4;    // per block: 64 tokens
+constexpr int kOutTiles = 4;      // per block: 64 outputs, one warp for each 16
+constexpr int kStage = 32;        // inputs per stage
+constexpr int kStageTiles = kStage / kTile;
+constexpr int kStripStages = 8;   // stages per strip: 256 inputs
+constexpr int kCoreBlock = kOutTiles * kWarp;  // threads
 
 // REVIEW(packed-tiles): Where the split values go. In an ordinary row-major
 // matrix the 16 rows of a tile are far apart, so loading one tile touches 16
@@ -239,6 +237,12 @@ __global__ void split_kernel(const float* x, __half* packed, float* scales, int 
 // up by ordinary float32 additions, whose errors go both ways and mostly
 // cancel. Adding in two levels (steps into a strip, strips into the total)
 // keeps the chains short, which also limits the error.
+//
+// REVIEW(load-ahead): Copying a stage from GPU memory takes hundreds of cycles.
+// Loading, waiting and then computing was slower than the version without
+// shared memory. So the threads first ASK for the next stage (into registers,
+// 12 numbers each), compute the current one while the reads are under way, and
+// only then copy the registers to shared memory.
 __global__ void tensor_core_kernel(const __half* packed, const __half* W, float* y,
                                    const float* scales, int rows, int in, int out) {
     namespace wmma = nvcuda::wmma;
@@ -247,46 +251,82 @@ __global__ void tensor_core_kernel(const __half* packed, const __half* W, float*
     // W is [out, in] by rows; as the right-hand matrix we need its transpose,
     // which is the same memory read as column-major.
     using Weights = wmma::fragment<wmma::matrix_b, kTile, kTile, kTile, __half, wmma::col_major>;
-    __shared__ __align__(32) float result[kWarps][kTile][kTile];
-    const int lane = threadIdx.x % kWarp, warp = threadIdx.x / kWarp;
-    const int row0 = blockIdx.y * kTileRows;
-    const int out0 = blockIdx.x * kTileOuts + warp * kTile;  // this warp's first output
-    const int n_tiles = min(div_up(rows - row0, kTile), kTileRows / kTile);
-    if (out0 >= out) return;
+    __shared__ __align__(16) __half weights[kOutTiles * kTile][kStage];
+    __shared__ __align__(16) __half tokens[kTokenTiles][kStageTiles][2][kTile * kTile];  // [..][hi, lo]
+    const int id = threadIdx.x, lane = id % kWarp, warp = id / kWarp;
+    const int row0 = blockIdx.y * kTokenTiles * kTile, out0 = blockIdx.x * kOutTiles * kTile;
+    const int padded = div_up(rows, kTile) * kTile;
 
-    Sums total[kTileRows / kTile], strip[kTileRows / kTile];
-    for (int t = 0; t < n_tiles; ++t) {
+    // Everything is copied in pieces of 8 halves (int4 = 16 bytes).
+    constexpr int kPiece = 8;
+    constexpr int kWeightPieces = sizeof(weights) / sizeof(int4), kTokenPieces = sizeof(tokens) / sizeof(int4);
+    static_assert(kWeightPieces % kCoreBlock == 0 && kTokenPieces % kCoreBlock == 0, "uneven shares");
+    constexpr int kPerRow = kStage / kPiece, kPerTile = 2 * kTile * kTile / kPiece;
+    constexpr int kMyWeights = div_up(kWeightPieces, kCoreBlock), kMyTokens = div_up(kTokenPieces, kCoreBlock);
+    int4 next_w[kMyWeights], next_t[kMyTokens];
+    const int4 zero = make_int4(0, 0, 0, 0);
+    auto ask = [&](int k0) {
+        for (int p = 0, i = id; p < kMyWeights; ++p, i += kCoreBlock) {
+            const int o = out0 + i / kPerRow, k = k0 + i % kPerRow * kPiece;
+            next_w[p] = o < out && k < in
+                            ? *reinterpret_cast<const int4*>(W + static_cast<size_t>(o) * in + k) : zero;
+        }
+        for (int p = 0, i = id; p < kMyTokens; ++p, i += kCoreBlock) {
+            const int tile = i / kPerTile;
+            const int row = row0 + tile / kStageTiles * kTile, k = k0 + tile % kStageTiles * kTile;
+            next_t[p] = row < padded && k < in
+                            ? *reinterpret_cast<const int4*>(packed + packed_index(row, k, in) + i % kPerTile * kPiece)
+                            : zero;
+        }
+    };
+    auto store = [&] {
+        for (int p = 0, i = id; p < kMyWeights; ++p, i += kCoreBlock)
+            reinterpret_cast<int4*>(weights)[i] = next_w[p];
+        for (int p = 0, i = id; p < kMyTokens; ++p, i += kCoreBlock)
+            reinterpret_cast<int4*>(tokens)[i] = next_t[p];
+    };
+
+    Sums total[kTokenTiles], strip[kTokenTiles];
+    for (int t = 0; t < kTokenTiles; ++t) {
         wmma::fill_fragment(total[t], 0.0f);
         wmma::fill_fragment(strip[t], 0.0f);
     }
-    for (int k = 0; k < in; k += kTile) {
-        Weights w;
-        wmma::load_matrix_sync(w, W + static_cast<size_t>(out0) * in + k, in);
-        const bool strip_ends = (k / kTile) % kStripSteps == kStripSteps - 1 || k + kTile >= in;
-        for (int t = 0; t < n_tiles; ++t) {
-            const __half* tile = packed + packed_index(row0 + t * kTile, k, in);
-            Tokens a;
-            Sums part;
-            wmma::fill_fragment(part, 0.0f);
-            wmma::load_matrix_sync(a, tile + kTile * kTile, kTile);  // lo: the small terms first
-            wmma::mma_sync(part, a, w, part);
-            wmma::load_matrix_sync(a, tile, kTile);                  // hi
-            wmma::mma_sync(part, a, w, part);
-            for (int i = 0; i < part.num_elements; ++i) {
-                strip[t].x[i] += part.x[i];
-                if (strip_ends) {
+    ask(0);
+    for (int k0 = 0, stage = 1; k0 < in; k0 += kStage, ++stage) {
+        __syncthreads();  // all warps are done with the previous stage
+        store();
+        __syncthreads();
+        if (k0 + kStage < in) ask(k0 + kStage);
+        for (int j = 0; j < kStageTiles; ++j) {
+            Weights w;
+            wmma::load_matrix_sync(w, &weights[warp * kTile][j * kTile], kStage);
+            for (int t = 0; t < kTokenTiles; ++t) {
+                Tokens a;
+                Sums part;
+                wmma::fill_fragment(part, 0.0f);
+                wmma::load_matrix_sync(a, tokens[t][j][1], kTile);  // lo: the small terms first
+                wmma::mma_sync(part, a, w, part);
+                wmma::load_matrix_sync(a, tokens[t][j][0], kTile);  // hi
+                wmma::mma_sync(part, a, w, part);
+                for (int i = 0; i < part.num_elements; ++i) strip[t].x[i] += part.x[i];
+            }
+        }
+        if (stage % kStripStages == 0 || k0 + kStage >= in)
+            for (int t = 0; t < kTokenTiles; ++t)
+                for (int i = 0; i < strip[t].num_elements; ++i) {
                     total[t].x[i] += strip[t].x[i];
                     strip[t].x[i] = 0.0f;
                 }
-            }
-        }
     }
 
-    for (int t = 0; t < n_tiles; ++t) {
-        wmma::store_matrix_sync(&result[warp][0][0], total[t], kTile, wmma::mem_row_major);
+    __syncthreads();  // `tokens` is no longer needed: reuse it for the results
+    static_assert(sizeof(tokens) >= kOutTiles * kTile * kTile * sizeof(float), "no room for results");
+    float* result = reinterpret_cast<float*>(tokens) + warp * kTile * kTile;
+    for (int t = 0; t < kTokenTiles; ++t) {
+        wmma::store_matrix_sync(result, total[t], kTile, wmma::mem_row_major);
         for (int e = lane; e < kTile * kTile; e += kWarp) {
-            const int r = row0 + t * kTile + e / kTile, c = e % kTile;
-            if (r < rows) y[static_cast<size_t>(r) * out + out0 + c] = result[warp][e / kTile][c] / scales[r];
+            const int r = row0 + t * kTile + e / kTile, o = out0 + warp * kTile + e % kTile;
+            if (r < rows && o < out) y[static_cast<size_t>(r) * out + o] = result[e] / scales[r];
         }
         // The next store reuses this warp's part of `result`: all lanes must
         // have read theirs. Only this warp is involved, so no block-wide wait.
@@ -316,14 +356,16 @@ __global__ void rope_kernel(float* x, const int32_t* positions, const float* inv
 
 // ---------------------------------------------------------------------------
 // Attention: first the new keys and values go into the caches, then one block
-// per (head, new token).
+// per (head, up to ROWS new tokens).
 //
 // REVIEW(gpu-attention): The block computes scores over all earlier positions,
 // their softmax, and the weighted sum of values, without leaving the GPU. Work
 // is divided so memory reads stay coalesced: with W warps, warp w takes
 // positions w, w + W, w + 2 W, ..., and the 32 lanes of a warp split ONE key (or
-// value) vector between them, so a warp always reads consecutive numbers. The scores live in
-// shared memory, which limits the context to about 12,000 tokens.
+// value) vector between them, so a warp always reads consecutive numbers. The
+// scores live in shared memory, which limits the context to 8,192 tokens in decode.
+// In a prompt, neighboring tokens need the same keys and values, so one block
+// handles up to 4 tokens and uses everything it reads for each of them.
 // ---------------------------------------------------------------------------
 __global__ void append_kernel(AttentionArgs a, size_t n) {
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -336,82 +378,102 @@ __global__ void append_kernel(AttentionArgs a, size_t n) {
     c.v[to] = a.v[i];
 }
 
-//
 // REVIEW(memory-latency): One read from GPU memory takes hundreds of cycles, but
-// many can be under way at once. In decode there are only as many blocks as
-// heads, so warps that read one key, wait, read the next, wait, ... leave the
-// GPU mostly idle. There each warp requests AHEAD = 4 keys before it uses the
-// first, and a block has 1024 threads. In prefill thousands of blocks take
-// turns, which hides the waiting already; fetching ahead only costs registers,
-// so fewer blocks fit, and it is slower. Measured in docs/cuda.md.
+// many can be under way at once, so there must be enough warps to keep the GPU
+// busy while others wait. In prefill there are thousands of blocks. In decode
+// there are only as many as heads, so each gets 1024 threads instead of 256.
+//
+// REVIEW(register-arrays): Small arrays such as q and acc below live in registers
+// only if every index is known at compile time; otherwise the compiler moves
+// them to "local" memory, which is ordinary slow GPU memory. So the loops here
+// have constant bounds (which lets the compiler unroll them) and test inside
+// whether there is anything to do. Loops up to n or hd were 2 to 3 times slower.
 constexpr int kMaxLaneElems = 4;  // so head_dim can be at most 128
 constexpr int kDecodeRows = 4;    // up to this many tokens, use the decode shape
 constexpr int kDecodeBlock = 1024;
 
-template <int THREADS, int AHEAD>
-__global__ void attention_kernel(AttentionArgs a) {
+template <int THREADS, int ROWS>
+__global__ void attention_kernel(AttentionArgs a, int max_context) {
     extern __shared__ float shared[];
     constexpr int warps = THREADS / kWarp;
     const int lane = threadIdx.x % kWarp, warp = threadIdx.x / kWarp;
-    const int h = blockIdx.x, t = blockIdx.y;
-    const int hd = a.head_dim, kv_dim = a.n_kv_heads * hd;
+    const int h = blockIdx.x, hd = a.head_dim, kv_dim = a.n_kv_heads * hd;
     const int kv_h = h / (a.n_heads / a.n_kv_heads);
-    const int ctx = a.positions[t] + 1;  // causal: this position and all before it
-    const CachePtr cache = a.caches[a.item[t]];
-    float* partial = shared;                  // [warps][hd]; also reduction scratch
-    float* scores = shared + warps * hd;      // [ctx]
-    const float* q = a.q + static_cast<size_t>(t) * a.n_heads * hd + h * hd;
-    const float* k = cache.k + kv_h * hd;
-    const float* v = cache.v + kv_h * hd;
-
-    // 1. Scores: dot(q, key s) / sqrt(head_dim).
     const float scale = 1.0f / sqrtf(static_cast<float>(hd));
-    float q_part[kMaxLaneElems] = {};
-    for (int i = lane, j = 0; i < hd; i += kWarp, ++j) q_part[j] = q[i];
-    for (int s0 = warp; s0 < ctx; s0 += AHEAD * warps) {
-        float key[AHEAD][kMaxLaneElems];
-        for (int u = 0; u < AHEAD && s0 + u * warps < ctx; ++u)
-            for (int i = lane, j = 0; i < hd; i += kWarp, ++j)
-                key[u][j] = k[static_cast<size_t>(s0 + u * warps) * kv_dim + i];
-        for (int u = 0; u < AHEAD && s0 + u * warps < ctx; ++u) {
-            float acc = 0.0f;
-            for (int i = lane, j = 0; i < hd; i += kWarp, ++j) acc += q_part[j] * key[u][j];
-            acc = warp_reduce(acc, Sum{});
-            if (lane == 0) scores[s0 + u * warps] = acc * scale;
-        }
-    }
-    __syncthreads();
+    float* partial = shared;                                     // [warps][hd]; also reduction scratch
+    auto scores = [&](int r) { return shared + warps * hd + r * max_context; };  // [ROWS][max_context]
 
-    // 2. Softmax (subtracting the maximum keeps exp() from overflowing).
-    float m = -INFINITY;
-    for (int s = threadIdx.x; s < ctx; s += THREADS) m = fmaxf(m, scores[s]);
-    m = block_reduce<warps>(m, partial, Max{});
-    float sum = 0.0f;
-    for (int s = threadIdx.x; s < ctx; s += THREADS) {
-        scores[s] = expf(scores[s] - m);
-        sum += scores[s];
-    }
-    sum = block_reduce<warps>(sum, partial, Sum{});
+    // Rows of different sequences have different caches: one run at a time.
+    const int end = min(static_cast<int>(blockIdx.y + 1) * ROWS, a.rows);
+    for (int t0 = blockIdx.y * ROWS, n; t0 < end; t0 += n) {
+        for (n = 1; t0 + n < end && a.item[t0 + n] == a.item[t0];) ++n;
+        const CachePtr cache = a.caches[a.item[t0]];
+        const float* k = cache.k + kv_h * hd;
+        const float* v = cache.v + kv_h * hd;
+        const int first_ctx = a.positions[t0] + 1;  // causal: row r sees first_ctx + r positions
+        const int ctx = first_ctx + n - 1;
+        __syncthreads();
 
-    // 3. Weighted sum of values: each warp over its own positions, then the
-    // warps' partial vectors are added up.
-    float acc[kMaxLaneElems] = {};
-    for (int s0 = warp; s0 < ctx; s0 += AHEAD * warps) {
-        float val[AHEAD][kMaxLaneElems];
-        for (int u = 0; u < AHEAD && s0 + u * warps < ctx; ++u)
-            for (int i = lane, j = 0; i < hd; i += kWarp, ++j)
-                val[u][j] = v[static_cast<size_t>(s0 + u * warps) * kv_dim + i];
-        for (int u = 0; u < AHEAD && s0 + u * warps < ctx; ++u) {
-            const float p = scores[s0 + u * warps];
-            for (int i = lane, j = 0; i < hd; i += kWarp, ++j) acc[j] += p * val[u][j];
+        // 1. Scores: dot(q, key s) / sqrt(head_dim).
+        float q[ROWS][kMaxLaneElems] = {};
+        for (int r = 0; r < ROWS; ++r) if (r < n)
+            for (int j = 0, i = lane; j < kMaxLaneElems; ++j, i += kWarp) if (i < hd)
+                q[r][j] = a.q[static_cast<size_t>(t0 + r) * a.n_heads * hd + h * hd + i];
+        for (int s = warp; s < ctx; s += warps) {
+            float key[kMaxLaneElems] = {};
+            for (int j = 0, i = lane; j < kMaxLaneElems; ++j, i += kWarp) if (i < hd)
+                key[j] = k[static_cast<size_t>(s) * kv_dim + i];
+            for (int r = 0; r < ROWS; ++r) {
+                if (r >= n) break;
+                float dot = 0.0f;
+                for (int j = 0; j < kMaxLaneElems; ++j) dot += q[r][j] * key[j];
+                dot = warp_reduce(dot, Sum{});
+                if (lane == 0) scores(r)[s] = dot * scale;
+            }
         }
-    }
-    for (int i = lane, j = 0; i < hd; i += kWarp, ++j) partial[warp * hd + i] = acc[j];
-    __syncthreads();
-    if (threadIdx.x < hd) {
-        float total = 0.0f;
-        for (int w = 0; w < warps; ++w) total += partial[w * hd + threadIdx.x];
-        a.out[static_cast<size_t>(t) * a.n_heads * hd + h * hd + threadIdx.x] = total / sum;
+        __syncthreads();
+
+        // 2. Softmax (subtracting the maximum keeps exp() from overflowing).
+        // Later tokens get weight 0.
+        float sum[ROWS];
+        for (int r = 0; r < ROWS; ++r) {
+            if (r >= n) break;
+            float* w = scores(r);
+            float m = -INFINITY;
+            for (int s = threadIdx.x; s < first_ctx + r; s += THREADS) m = fmaxf(m, w[s]);
+            m = block_reduce<warps>(m, partial, Max{});
+            float part = 0.0f;
+            for (int s = threadIdx.x; s < ctx; s += THREADS) {
+                w[s] = s < first_ctx + r ? expf(w[s] - m) : 0.0f;
+                part += w[s];
+            }
+            sum[r] = block_reduce<warps>(part, partial, Sum{});
+        }
+
+        // 3. Weighted sum of values: each warp over its own positions, then the
+        // warps' partial vectors are added up.
+        float acc[ROWS][kMaxLaneElems] = {};
+        for (int s = warp; s < ctx; s += warps) {
+            float val[kMaxLaneElems] = {};
+            for (int j = 0, i = lane; j < kMaxLaneElems; ++j, i += kWarp) if (i < hd)
+                val[j] = v[static_cast<size_t>(s) * kv_dim + i];
+            for (int r = 0; r < ROWS; ++r) {
+                if (r >= n) break;
+                const float p = scores(r)[s];
+                for (int j = 0; j < kMaxLaneElems; ++j) acc[r][j] += p * val[j];
+            }
+        }
+        for (int r = 0; r < ROWS; ++r) {
+            if (r >= n) break;
+            for (int j = 0, i = lane; j < kMaxLaneElems; ++j, i += kWarp) if (i < hd) partial[warp * hd + i] = acc[r][j];
+            __syncthreads();
+            if (static_cast<int>(threadIdx.x) < hd) {
+                float total = 0.0f;
+                for (int w = 0; w < warps; ++w) total += partial[w * hd + threadIdx.x];
+                a.out[static_cast<size_t>(t0 + r) * a.n_heads * hd + h * hd + threadIdx.x] = total / sum[r];
+            }
+            __syncthreads();
+        }
     }
 }
 
@@ -471,8 +533,8 @@ void linear_tensor_cores(const float* x, const uint16_t* W, float* y, void* scra
     __half* packed = static_cast<__half*>(scratch);
     float* scales = reinterpret_cast<float*>(packed + 2 * static_cast<size_t>(padded) * in);
     split_kernel<<<padded, kBlock, 0, stream>>>(x, packed, scales, rows, in);
-    const dim3 grid(div_up(out, kTileOuts), div_up(rows, kTileRows));
-    tensor_core_kernel<<<grid, kBlock, 0, stream>>>(packed, reinterpret_cast<const __half*>(W), y,
+    const dim3 grid(div_up(out, kOutTiles * kTile), div_up(rows, kTokenTiles * kTile));
+    tensor_core_kernel<<<grid, kCoreBlock, 0, stream>>>(packed, reinterpret_cast<const __half*>(W), y,
                                                     scales, rows, in, out);
     check(cudaGetLastError(), "linear (tensor cores)");
 }
@@ -487,18 +549,24 @@ void rope(float* x, const int32_t* positions, const float* inv_freq, int rows, i
 void attention(const AttentionArgs& a, int max_context, cudaStream_t stream) {
     if (a.head_dim > kMaxLaneElems * kWarp)
         throw std::runtime_error("CUDA attention: head_dim above 128 is not supported");
-    constexpr size_t kMaxShared = 48 * 1024;
-    auto shared_bytes = [&](int threads) {
-        return sizeof(float) * (static_cast<size_t>(threads / kWarp) * a.head_dim + max_context);
-    };
-    const bool decode = a.rows <= kDecodeRows && shared_bytes(kDecodeBlock) <= kMaxShared;
-    const int threads = decode ? kDecodeBlock : kBlock;
-    const size_t shared = shared_bytes(threads);
-    if (shared > kMaxShared)
-        throw std::runtime_error("CUDA attention: the context is too long for shared memory");
     const size_t n = static_cast<size_t>(a.rows) * a.n_kv_heads * a.head_dim;
     append_kernel<<<blocks_for(n), kBlock, 0, stream>>>(a, n);
-    (decode ? attention_kernel<kDecodeBlock, 4> : attention_kernel<kBlock, 1>)<<<dim3(a.n_heads, a.rows), threads, shared, stream>>>(a);
+
+    // The first shape whose shared memory fits: long contexts leave room for
+    // the scores of fewer tokens.
+    constexpr size_t kMaxShared = 48 * 1024;
+    bool launched = false;
+    auto launch = [&](auto kernel, int threads, int rows) {
+        const size_t shared =
+            sizeof(float) * (static_cast<size_t>(threads / kWarp) * a.head_dim + static_cast<size_t>(rows) * max_context);
+        if (launched || shared > kMaxShared) return;
+        kernel<<<dim3(a.n_heads, div_up(a.rows, rows)), threads, shared, stream>>>(a, max_context);
+        launched = true;
+    };
+    if (a.rows <= kDecodeRows) launch(attention_kernel<kDecodeBlock, 1>, kDecodeBlock, 1);
+    launch(attention_kernel<kBlock, 4>, kBlock, 4);
+    launch(attention_kernel<kBlock, 1>, kBlock, 1);
+    if (!launched) throw std::runtime_error("CUDA attention: the context is too long for shared memory");
     check(cudaGetLastError(), "attention");
 }
 

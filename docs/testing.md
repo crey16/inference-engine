@@ -71,6 +71,10 @@ Twelve mistakes put into the CUDA code on purpose (2026-12-24) were all caught:
 | input's low half dropped; rows not scaled | `LinearKeepsAccuracyAtAnyScale` |
 | replayed step keeps old inputs; recording's context limit too small | `ReplayedStepsMatchTheCpu` |
 
+After the prefill kernels were rewritten, nine more mistakes were tried. Seven were caught, one cannot
+change a result, and one (a softmax maximum that misses the newest token) was not: scores that far apart
+never occurred. `Cuda.AttentionWithFarApartScores` now covers it.
+
 The missing epsilon produces NaN, which `Cuda.RmsNorm` did not notice at first: a loop keeping the
 largest difference can overwrite NaN with the next number. `max_abs_diff` now stops at the first
 NaN, for `engine verify` too.

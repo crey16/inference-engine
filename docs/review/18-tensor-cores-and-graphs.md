@@ -2,7 +2,7 @@
 
 Read `docs/cuda.md`, `split_kernel` and `tensor_core_kernel` in `src/cuda/kernels.cu`, and
 `Recording`, `run_step` and `record` in `src/cuda/cuda_backend.cpp`. Markers:
-`REVIEW(tensor-cores)`, `(split-float)`, `(tiled-matmul)`, `(packed-tiles)`, `(truncated-sums)`, `(occupancy)`, `(memory-latency)`,
+`REVIEW(tensor-cores)`, `(split-float)`, `(tiled-matmul)`, `(packed-tiles)`, `(truncated-sums)`, `(load-ahead)`, `(register-arrays)`, `(memory-latency)`,
 `(cuda-graphs)`, `(nan-compare)`.
 
 ## What to understand
@@ -13,15 +13,16 @@ Read `docs/cuda.md`, `split_kernel` and `tensor_core_kernel` in `src/cuda/kernel
    of terms n, but errors in both directions only with about sqrt(n).
 4. **Prefill versus decode.** Why decode is limited by memory bandwidth and prefill by arithmetic;
    how many times each weight is used per read in both kernels.
-5. **Registers and occupancy.** Why 32 tokens per block beat 64 and 128.
+5. **Loading ahead.** Why copying weights to shared memory was slower at first, and what requesting
+   the next stage early changes. Why arrays need constant indexes to stay in registers.
 6. **Launch overhead.** Why it hurts the small model more than the large one.
 7. **What a CUDA graph freezes** (arguments, addresses) and how changing ids and positions get in.
 8. **Why a recording needs its own memory pool.** Describe the bug that would appear without it.
 
 ## Questions an interviewer could ask
 - You found an accuracy problem that the end-to-end test did not show. How, and why did it matter?
-- How would you make prefill faster still? (Fewer cache lines per weight tile, bfloat16 or 8-bit
-  weights, larger tiles with fewer sums in registers.)
+- How would you make prefill faster still? (Drop the `lo` part, 8-bit weights, attention on the
+  tensor cores.)
 - Why is a recording keyed by batch size?
 - What would change for a second GPU?
 

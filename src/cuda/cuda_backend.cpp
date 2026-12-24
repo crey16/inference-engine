@@ -333,9 +333,15 @@ private:
     // The longest context in this step, rounded up to 1024, 2048, 4096, ...: it
     // decides how much shared memory attention asks for, which is frozen in a
     // recording. Rounding means a growing sequence needs a new one only rarely.
+    // Steps with prompts are never recorded, so they get exactly what they need.
     static int context_limit(const StepInputs& in) {
         size_t longest = 0, limit = 1024;
-        for (const StepInputs::Item& i : in.items) longest = std::max(longest, i.start + i.n);
+        bool prompt = false;
+        for (const StepInputs::Item& i : in.items) {
+            longest = std::max(longest, i.start + i.n);
+            prompt |= i.n > 1;
+        }
+        if (prompt) return int(longest);
         while (limit < longest) limit *= 2;
         return int(limit);
     }

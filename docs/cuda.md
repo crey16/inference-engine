@@ -38,6 +38,24 @@ simple: freed memory can be reused at once (whatever reuses it runs later), and 
   scores, softmax and the weighted sum of values. Scores are kept in shared memory, which
   limits the context to about 12,000 tokens (SmolLM2's limit is 8,192).
 
+## Attention: two shapes of the same kernel
+A read from GPU memory takes hundreds of cycles. In decode there are only as many blocks as
+heads (9 or 32), too few to hide that wait, so each block has 1,024 threads and each warp
+requests four keys before using the first. In prefill thousands of blocks take turns; there the
+plain version (256 threads, one key at a time) is better. 512-token prompt, 128 generated,
+float16, tokens per second, 3 to 4 alternating runs of each build:
+
+| Version | 1.7B prefill | 1.7B decode | 135M decode |
+|---|---|---|---|
+| Plain everywhere | 1,789-2,163 | 66-67 | 173-189 |
+| One pass with a running softmax, 8 tokens per read | 713-793 | 71-72 | 328-351 |
+| Ahead for decode, block size read at run time | 1,500-1,647 | 76-78 | 350-357 |
+| **Ahead for decode, block size a template constant (used)** | **1,558-2,128** | **73-78** | **326-359** |
+
+The one-pass version reads memory half as often, but needs so many registers in prefill that few
+blocks fit. Prefill timings vary a lot between runs on this machine (135M: 6,500 to 16,500), so
+small prefill differences here mean nothing.
+
 ## Prefill on the tensor cores
 A tensor core multiplies two 16 x 16 tiles in one instruction, but only takes float16 inputs.
 Three problems had to be solved.

@@ -2,7 +2,7 @@
 
 Read `docs/cuda.md`, `split_kernel` and `tensor_core_kernel` in `src/cuda/kernels.cu`, and
 `Recording`, `run_step` and `record` in `src/cuda/cuda_backend.cpp`. Markers:
-`REVIEW(tensor-cores)`, `(split-float)`, `(tiled-matmul)`, `(packed-tiles)`, `(truncated-sums)`, `(occupancy)`,
+`REVIEW(tensor-cores)`, `(split-float)`, `(tiled-matmul)`, `(packed-tiles)`, `(truncated-sums)`, `(occupancy)`, `(memory-latency)`,
 `(cuda-graphs)`, `(nan-compare)`.
 
 ## What to understand

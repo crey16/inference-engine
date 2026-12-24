@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstring>
 #include <memory>
+#include <stdexcept>
 
 #if defined(__ARM_NEON)
 #include <arm_neon.h>

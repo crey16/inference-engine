@@ -197,3 +197,8 @@ Full table in `docs/int4.md` (one run each). 1.7B at 6 threads: prefill 177 / de
 llama.cpp 417-422 / 104; at 8 threads decode 107 versus 98. 135M at 6 threads: prefill 831 /
 decode 392 versus 2555-3644 / 467. GGUFs made locally with
 `llama-quantize models/gguf/<model>-f32.gguf models/gguf/<model>-q4_0.gguf Q4_0`.
+
+## 2026-12-23: 4x4 quantized prefill tiles
+Side by side with the 2x2 build (details in `docs/int4.md`): 1.7B Q4_0 prefill +11-20%, Q8_0
+about +5%, 135M Q8_0 +40% at 8 threads; decode unchanged. Noisy runs on a warm machine.
+

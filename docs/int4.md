@@ -70,3 +70,14 @@ from repacking weights at load (see `docs/int8.md`).
 For SmolLM2-1.7B-Instruct as an application's model, Q8_0 is the default: nearly float32
 quality at 84 tokens/s. Q4_0 suits memory-limited machines or when decode speed matters more
 than +8% perplexity.
+
+## Update: 4x4 tiles for quantized prefill
+The quantized kernels now use 4x4 tiles for prefill (2x2 before; decode still goes one weight
+row at a time). Each output keeps its own accumulators, so the tile shape changes no result
+(sampled output byte-identical before and after; tests cover full and partial tiles). Measured
+side by side with the 2x2 build on 1.7B, 128-token prompt, 6 threads, three alternating runs:
+Q4_0 prefill +11-20% (about 180-208 -> 207-231 tokens/s), Q8_0 mixed to about +5%, 135M Q8_0
+1221 -> 1746 tokens/s at 8 threads. 2x4 and 4x2 were in between. Loading each block once per
+tile explicitly (instead of once per row and column pair) changed nothing: the compiler had
+already done it. The machine was warm and runs were noisy (+-10%), so treat these as ranges.
+

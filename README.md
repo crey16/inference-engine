@@ -55,7 +55,8 @@ higher numbers for both engines, e.g. 258 versus 195 decode at 6 threads on 2026
   the same 8-bit function. See [`docs/int8.md`](docs/int8.md).
 - **4-bit weights** (llama.cpp's Q4_0): 1.7B decode 98 tokens/s at 6 threads, 107 at 8
   (llama.cpp Q4_0: 104 / 98), model 1 GB. Perplexity +8% on 1.7B, the same as PyTorch running
-  the same 4-bit function; greedy text equal to llama.cpp's. See [`docs/int4.md`](docs/int4.md).
+  the same 4-bit function; greedy text equal to llama.cpp's. Quantized prefill uses 4x4
+  tiles (+5-20%). See [`docs/int4.md`](docs/int4.md).
 - **Batching** (several requests per forward pass, continuous batching): total decode on
   1.7B Q8_0 rises from 87 to 179 tokens/s with 4 requests. See [`docs/batching.md`](docs/batching.md).
 - **HTTP server** (`engine serve`): a hand-written HTTP/1.1 + JSON API with streaming,

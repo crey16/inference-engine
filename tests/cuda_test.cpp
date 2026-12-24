@@ -155,7 +155,11 @@ TEST(Cuda, Linear) {
                           Shape{1, 4, 1}, Shape{2, 128, 100}, Shape{3, 132, 33}, Shape{8, 64, 7},
                           Shape{15, 192, 65}, Shape{16, 576, 192}, Shape{31, 260, 129},
                           Shape{33, 576, 576}, Shape{64, 96, 64}, Shape{77, 61, 50},
-                          Shape{130, 576, 1537}, Shape{40, 2048, 130}}) {
+                          Shape{130, 576, 1537}, Shape{40, 2048, 130},
+                          // tensor cores: full and partial blocks of tokens, outputs and inputs
+                          Shape{9, 16, 16}, Shape{64, 64, 128}, Shape{65, 80, 144}, Shape{200, 576, 1536},
+                          Shape{17, 1536, 576}, Shape{100, 2048, 256}, Shape{20, 8192, 64},
+                          Shape{1, 8192, 64}}) {
         const Matrix x = random_matrix(s.rows, s.in, 8);
         const Matrix w = random_matrix(s.out, s.in, 9);
         const std::vector<uint16_t> h = to_halves(w);
@@ -167,6 +171,30 @@ TEST(Cuda, Linear) {
         const Weight gh = gpu()->place(WeightRef(h.data()), s.out, s.in);
         expect_close(gpu()->download(gpu()->linear(to(*gpu(), x), gw, s.out)), exact_linear(x, w), tol);
         expect_close(gpu()->download(gpu()->linear(to(*gpu(), x), gh, s.out)), exact_linear(x, wh), tol);
+    }
+}
+
+// The tensor cores compute in float16, which overflows at 65,504 and has few
+// digits near zero: rows of very different sizes must all stay accurate, and
+// one row's size must not affect another's.
+TEST(Cuda, LinearKeepsAccuracyAtAnyScale) {
+    Matrix x = random_matrix(20, 128, 30);
+    const float sizes[] = {1e6f, 1e-6f, 1.0f, 1e20f, 1e-20f};
+    for (size_t r = 0; r < x.rows; ++r)
+        for (size_t c = 0; c < x.cols; ++c) x.row(r)[c] *= sizes[r % 5];
+    x.row(2)[7] = 5000.0f;                               // one large value among small ones
+    std::fill(x.row(7), x.row(7) + x.cols, 0.0f);        // an all-zero row
+    const Matrix w = random_matrix(48, 128, 31);
+    const std::vector<uint16_t> h = to_halves(w);
+    Matrix wh = w;
+    for (size_t i = 0; i < h.size(); ++i) wh.data[i] = half_to_float(h[i]);
+    const Matrix want = exact_linear(x, wh);
+    const Matrix got = gpu()->download(gpu()->linear(to(*gpu(), x), gpu()->place(WeightRef(h.data()), 48, 128), 48));
+    for (size_t r = 0; r < x.rows; ++r) {
+        float largest = 0.0f;
+        for (size_t c = 0; c < x.cols; ++c) largest = std::max(largest, std::fabs(x.row(r)[c]));
+        for (size_t o = 0; o < 48; ++o)
+            EXPECT_NEAR(got.row(r)[o], want.row(r)[o], 1e-5f * largest) << "row " << r;
     }
 }
 

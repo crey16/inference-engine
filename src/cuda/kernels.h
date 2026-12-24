@@ -21,6 +21,11 @@ void rmsnorm(const float* x, const float* weight, float* y, int rows, int cols, 
 // y[rows, out] = x[rows, in] * W[out, in]^T
 template <typename WT>
 void linear(const float* x, const WT* W, float* y, int rows, int in, int out, cudaStream_t stream);
+// The same product for many tokens (prefill) with float16 weights, on the
+// tensor cores. Needs in and out to be multiples of 16, and scratch memory.
+size_t tensor_core_scratch_bytes(int rows, int in);
+void linear_tensor_cores(const float* x, const uint16_t* W, float* y, void* scratch, int rows,
+                         int in, int out, cudaStream_t stream);
 void rope(float* x, const int32_t* positions, const float* inv_freq, int rows, int cols,
           int head_dim, cudaStream_t stream);
 

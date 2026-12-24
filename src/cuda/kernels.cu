@@ -13,6 +13,7 @@
 #include "kernels.h"
 
 #include <cuda_fp16.h>
+#include <mma.h>
 
 #include <stdexcept>
 #include <string>
@@ -31,7 +32,7 @@ constexpr int kBlock = 256;               // threads per block
 constexpr int kWarps = kBlock / kWarp;
 
 template <typename T>
-T div_up(T a, T b) { return (a + b - 1) / b; }
+__host__ __device__ T div_up(T a, T b) { return (a + b - 1) / b; }
 
 __device__ __forceinline__ float to_f32(float v) { return v; }
 __device__ __forceinline__ float to_f32(uint16_t v) {
@@ -160,6 +161,120 @@ __global__ void matvec_kernel(const float* x, const WT* W, float* y, int in, int
     for (int r = 0; r < R; ++r) {
         const float total = warp_reduce(acc[r], Sum{});
         if (lane == 0) y[static_cast<size_t>(r) * out + o] = total;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Matrix multiply for many tokens (prefill), on the tensor cores.
+//
+// REVIEW(tensor-cores): A tensor core is a circuit that multiplies two small
+// matrices in one instruction: here a warp computes D += A * B on 16 x 16
+// tiles, 4,096 multiply-adds. The inputs are float16, the sums float32. The
+// 32 lanes hold each tile together (a "fragment", in an order the hardware
+// chooses), so tiles are only loaded, multiplied and stored as a whole.
+//
+// REVIEW(split-float): Our token vectors are float32, and rounding them to
+// float16 (11 significant bits) would cost accuracy that `engine verify`
+// notices. So each value is split exactly like a price into dollars and cents:
+//   hi = x rounded to float16,   lo = (x - hi) rounded to float16
+// and x * w = hi * w + lo * w, two tensor-core multiplies. Together they carry
+// about 22 bits. Before splitting, each row is multiplied by a power of two
+// that brings its largest value near 2^14: float16 overflows at 65,504, and
+// very small numbers lose digits. Powers of two scale without any rounding.
+//
+// REVIEW(tiled-matmul): A warp computes 16 outputs for 64 tokens. Each weight
+// it reads is used for 64 tokens, so prefill needs 1/64 of the memory traffic
+// per token that decode needs, and arithmetic becomes the limit instead. The 8
+// warps of a block work on the same 64 tokens, so after one of them has read a
+// tile of tokens the others find it in the SM's cache.
+// ---------------------------------------------------------------------------
+constexpr int kTile = 16;                  // tensor-core tile side
+constexpr int kTileRows = 64;              // tokens per block
+constexpr int kTileOuts = kTile * kWarps;  // outputs per block
+constexpr int kStripSteps = 16;            // steps of 16 inputs per strip
+
+// Splits row r of x (one block per row) into hi and lo, scaled by scales[r].
+// Rows from `rows` on, which fill up the last tile, become zero.
+__global__ void split_kernel(const float* x, __half* hi, __half* lo, float* scales, int rows, int cols) {
+    __shared__ float scratch[kWarps];
+    const int row = blockIdx.x;
+    const size_t at = static_cast<size_t>(row) * cols;
+    if (row >= rows) {
+        for (int i = threadIdx.x; i < cols; i += kBlock) hi[at + i] = lo[at + i] = __float2half(0.0f);
+        return;
+    }
+    float m = 0.0f;
+    for (int i = threadIdx.x; i < cols; i += kBlock) m = fmaxf(m, fabsf(x[at + i]));
+    m = block_reduce(m, scratch, Max{});
+    const float scale = m > 0.0f && isfinite(m) ? exp2f(fminf(13.0f - floorf(log2f(m)), 120.0f)) : 1.0f;
+    for (int i = threadIdx.x; i < cols; i += kBlock) {
+        const float scaled = x[at + i] * scale;
+        const __half h = __float2half(scaled);
+        hi[at + i] = h;
+        lo[at + i] = __float2half(scaled - __half2float(h));
+    }
+    if (threadIdx.x == 0) scales[row] = scale;
+}
+
+// REVIEW(truncated-sums): The tensor core's running float32 sum is rounded
+// toward zero, not to nearest: measured, long sums came out too small in
+// nearly every case, by 10 times the usual rounding error. So a sum inside the
+// tensor core only ever covers one 16-input step (`part`); the parts are added
+// up by ordinary float32 additions, whose errors go both ways and mostly
+// cancel. Adding in two levels (steps into a strip, strips into the total)
+// keeps the chains short, which also limits the error.
+__global__ void tensor_core_kernel(const __half* hi, const __half* lo, const __half* W, float* y,
+                                   const float* scales, int rows, int in, int out) {
+    namespace wmma = nvcuda::wmma;
+    using Sums = wmma::fragment<wmma::accumulator, kTile, kTile, kTile, float>;
+    using Tokens = wmma::fragment<wmma::matrix_a, kTile, kTile, kTile, __half, wmma::row_major>;
+    // W is [out, in] by rows; as the right-hand matrix we need its transpose,
+    // which is the same memory read as column-major.
+    using Weights = wmma::fragment<wmma::matrix_b, kTile, kTile, kTile, __half, wmma::col_major>;
+    __shared__ __align__(32) float result[kWarps][kTile][kTile];
+    const int lane = threadIdx.x % kWarp, warp = threadIdx.x / kWarp;
+    const int row0 = blockIdx.y * kTileRows;
+    const int out0 = blockIdx.x * kTileOuts + warp * kTile;  // this warp's first output
+    const int n_tiles = min(div_up(rows - row0, kTile), kTileRows / kTile);
+    if (out0 >= out) return;
+
+    Sums total[kTileRows / kTile], strip[kTileRows / kTile];
+    for (int t = 0; t < n_tiles; ++t) {
+        wmma::fill_fragment(total[t], 0.0f);
+        wmma::fill_fragment(strip[t], 0.0f);
+    }
+    for (int k = 0; k < in; k += kTile) {
+        Weights w;
+        wmma::load_matrix_sync(w, W + static_cast<size_t>(out0) * in + k, in);
+        const bool strip_ends = (k / kTile) % kStripSteps == kStripSteps - 1 || k + kTile >= in;
+        for (int t = 0; t < n_tiles; ++t) {
+            const size_t at = static_cast<size_t>(row0 + t * kTile) * in + k;
+            Tokens a;
+            Sums part;
+            wmma::fill_fragment(part, 0.0f);
+            wmma::load_matrix_sync(a, lo + at, in);  // the small terms first
+            wmma::mma_sync(part, a, w, part);
+            wmma::load_matrix_sync(a, hi + at, in);
+            wmma::mma_sync(part, a, w, part);
+            for (int i = 0; i < part.num_elements; ++i) {
+                strip[t].x[i] += part.x[i];
+                if (strip_ends) {
+                    total[t].x[i] += strip[t].x[i];
+                    strip[t].x[i] = 0.0f;
+                }
+            }
+        }
+    }
+
+    for (int t = 0; t < n_tiles; ++t) {
+        wmma::store_matrix_sync(&result[warp][0][0], total[t], kTile, wmma::mem_row_major);
+        for (int e = lane; e < kTile * kTile; e += kWarp) {
+            const int r = row0 + t * kTile + e / kTile, c = e % kTile;
+            if (r < rows) y[static_cast<size_t>(r) * out + out0 + c] = result[warp][e / kTile][c] / scales[r];
+        }
+        // The next store reuses this warp's part of `result`: all lanes must
+        // have read theirs. Only this warp is involved, so no block-wide wait.
+        __syncwarp();
     }
 }
 
@@ -303,6 +418,26 @@ void linear(const float* x, const WT* W, float* y, int rows, int in, int out, cu
         rows -= r;
     }
     check(cudaGetLastError(), "linear");
+}
+
+size_t tensor_core_scratch_bytes(int rows, int in) {
+    const size_t padded = div_up(rows, kTile) * kTile;
+    return 2 * padded * in * sizeof(__half) + rows * sizeof(float);
+}
+
+void linear_tensor_cores(const float* x, const uint16_t* W, float* y, void* scratch, int rows,
+                         int in, int out, cudaStream_t stream) {
+    if (in % kTile != 0 || out % kTile != 0)
+        throw std::runtime_error("CUDA linear: tensor cores need multiples of 16");
+    const int padded = div_up(rows, kTile) * kTile;
+    __half* hi = static_cast<__half*>(scratch);
+    __half* lo = hi + static_cast<size_t>(padded) * in;
+    float* scales = reinterpret_cast<float*>(lo + static_cast<size_t>(padded) * in);
+    split_kernel<<<padded, kBlock, 0, stream>>>(x, hi, lo, scales, rows, in);
+    const dim3 grid(div_up(out, kTileOuts), div_up(rows, kTileRows));
+    tensor_core_kernel<<<grid, kBlock, 0, stream>>>(hi, lo, reinterpret_cast<const __half*>(W), y,
+                                                    scales, rows, in, out);
+    check(cudaGetLastError(), "linear (tensor cores)");
 }
 
 void rope(float* x, const int32_t* positions, const float* inv_freq, int rows, int cols,

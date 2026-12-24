@@ -278,7 +278,12 @@ public:
 
     Tensor linear(const Tensor& x, const Weight& W, size_t out) override {
         Tensor y = alloc(x.rows, out);
-        if (W.ref.dtype == DType::F16)
+        if (W.ref.dtype == DType::F16 && x.rows >= kTensorCoreRows && x.cols % 16 == 0 && out % 16 == 0) {
+            const std::shared_ptr<void> scratch =
+                allocate(dev_, cuda::tensor_core_scratch_bytes(int(x.rows), int(x.cols)));
+            cuda::linear_tensor_cores(x.data, W.ref.f16(), y.data, scratch.get(), int(x.rows),
+                                      int(x.cols), int(out), stream());
+        } else if (W.ref.dtype == DType::F16)
             cuda::linear(x.data, W.ref.f16(), y.data, int(x.rows), int(x.cols), int(out), stream());
         else
             cuda::linear(x.data, W.ref.f32(), y.data, int(x.rows), int(x.cols), int(out), stream());
@@ -313,6 +318,9 @@ public:
     }
 
 private:
+    // From this many tokens on, the tensor-core kernel is used.
+    static constexpr size_t kTensorCoreRows = 9;
+
     cudaStream_t stream() const { return t_redirect ? t_redirect->stream : dev_->stream; }
 
     // The source may be reused as soon as this returns: ordinary ("pageable")

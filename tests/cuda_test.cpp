@@ -56,6 +56,20 @@ std::vector<uint16_t> to_halves(const Matrix& m) {
     return h;
 }
 
+// The inputs of a step with these ids or positions, for a single operation.
+StepInputs with_ids(std::vector<int32_t> ids) {
+    StepInputs in;
+    in.items = {{0, ids.size(), 0}};
+    in.positions.assign(ids.size(), 0);
+    in.ids = std::move(ids);
+    return in;
+}
+StepInputs with_positions(std::vector<int32_t> positions) {
+    StepInputs in = with_ids(std::vector<int32_t>(positions.size(), 0));
+    in.positions = std::move(positions);
+    return in;
+}
+
 TEST(Cuda, UploadDownloadAndCopyRows) {
     const Matrix a = random_matrix(7, 33, 1), b = random_matrix(9, 33, 2);
     const Tensor ta = to(*gpu(), a);
@@ -76,15 +90,15 @@ TEST(Cuda, EmbedAllHalvesAndFloats) {
     for (int i = 255; i >= 0; --i) ids.push_back(i);
     const Weight wc = cpu_backend()->place(WeightRef(halves.data()), 256, 256);
     const Weight wg = gpu()->place(WeightRef(halves.data()), 256, 256);
-    const Matrix want = cpu_backend()->download(cpu_backend()->embed(wc, ids, 256));
-    const Matrix got = gpu()->download(gpu()->embed(wg, ids, 256));
+    const Matrix want = cpu_backend()->download(cpu_backend()->embed(wc, with_ids(ids), 256));
+    const Matrix got = gpu()->download(gpu()->embed(wg, with_ids(ids), 256));
     for (size_t i = 0; i < want.data.size(); ++i) {
         if (std::isnan(want.data[i])) EXPECT_TRUE(std::isnan(got.data[i]));
         else EXPECT_EQ(got.data[i], want.data[i]);
     }
     const Matrix f = random_matrix(5, 40, 3);
     const Weight wf = gpu()->place(WeightRef(f.data.data()), 5, 40);
-    const Matrix row = gpu()->download(gpu()->embed(wf, {4, 0, 4}, 40));
+    const Matrix row = gpu()->download(gpu()->embed(wf, with_ids({4, 0, 4}), 40));
     for (size_t c = 0; c < 40; ++c) {
         EXPECT_EQ(row.row(0)[c], f.row(4)[c]);
         EXPECT_EQ(row.row(1)[c], f.row(0)[c]);
@@ -168,45 +182,56 @@ TEST(Cuda, Rope) {
     const Matrix x = random_matrix(4, 3 * 64, 10);
     const std::vector<int32_t> positions = {0, 1, 500, 8191};
     Tensor c = to(*cpu_backend(), x), g = to(*gpu(), x);
-    cpu_backend()->rope(c, 64, positions, cpu_backend()->upload(f.data(), 1, f.size()));
-    gpu()->rope(g, 64, positions, gpu()->upload(f.data(), 1, f.size()));
+    cpu_backend()->rope(c, 64, with_positions(positions), cpu_backend()->upload(f.data(), 1, f.size()));
+    gpu()->rope(g, 64, with_positions(positions), gpu()->upload(f.data(), 1, f.size()));
     expect_close(gpu()->download(g), cpu_backend()->download(c), 2e-6f);
     // Other positions afterwards: the backend remembers the last ones it saw.
     Tensor c2 = to(*cpu_backend(), x), g2 = to(*gpu(), x);
-    cpu_backend()->rope(c2, 64, {3, 2, 1, 0}, cpu_backend()->upload(f.data(), 1, f.size()));
-    gpu()->rope(g2, 64, {3, 2, 1, 0}, gpu()->upload(f.data(), 1, f.size()));
+    cpu_backend()->rope(c2, 64, with_positions({3, 2, 1, 0}), cpu_backend()->upload(f.data(), 1, f.size()));
+    gpu()->rope(g2, 64, with_positions({3, 2, 1, 0}), gpu()->upload(f.data(), 1, f.size()));
     expect_close(gpu()->download(g2), cpu_backend()->download(c2), 2e-6f);
 }
 
 TEST(Cuda, Attention) {
-    struct Case { size_t heads, kv, hd; std::vector<std::pair<size_t, size_t>> spans; };  // {start, n}
+    struct Case { size_t heads, kv, hd; std::vector<std::pair<size_t, size_t>> items; };  // {start, n}
     for (const Case& c : {Case{9, 3, 64, {{0, 1}}}, Case{9, 3, 64, {{0, 20}}}, Case{32, 32, 64, {{700, 1}}},
                           Case{4, 2, 16, {{3, 5}, {0, 1}, {300, 2}}}, Case{2, 1, 128, {{8, 9}}},
-                          Case{1, 1, 6, {{40, 3}}}, Case{2, 2, 64, {{8190, 1}}}}) {
-        size_t rows = 0;
-        for (const auto& s : c.spans) rows += s.second;
-        const Matrix q = random_matrix(rows, c.heads * c.hd, 11, 2.0f);
-        std::vector<Tensor> ck, cv, gk, gv;
-        for (size_t i = 0; i < c.spans.size(); ++i) {
-            const size_t len = c.spans[i].first + c.spans[i].second;
-            // Two rows beyond the sequence hold huge numbers: reading one would show.
-            Matrix k = random_matrix(len + 2, c.kv * c.hd, 12 + unsigned(i));
-            Matrix v = random_matrix(len + 2, c.kv * c.hd, 20 + unsigned(i));
-            for (size_t r = len; r < len + 2; ++r)
-                for (size_t j = 0; j < v.cols; ++j) k.row(r)[j] = v.row(r)[j] = 1e6f;
-            ck.push_back(to(*cpu_backend(), k)); cv.push_back(to(*cpu_backend(), v));
-            gk.push_back(to(*gpu(), k)); gv.push_back(to(*gpu(), v));
+                          Case{1, 1, 6, {{40, 3}}}, Case{3, 3, 64, {{1023, 1}, {1024, 1}}},
+                          Case{2, 2, 64, {{8190, 1}}}}) {
+        const size_t layers = 2, layer = 1;  // layer 0's caches must stay untouched
+        Backend* const backends[] = {cpu_backend().get(), gpu().get()};
+        Matrix out[2];
+        std::vector<Matrix> stored[2];
+        for (int d = 0; d < 2; ++d) {
+            Backend& b = *backends[d];
+            StepInputs in;
+            for (const auto& [start, n] : c.items) {
+                in.items.push_back({in.positions.size(), n, start});
+                for (size_t t = 0; t < n; ++t) in.positions.push_back(int32_t(start + t));
+            }
+            const size_t rows = in.positions.size();
+            in.ids.assign(rows, 0);
+            for (size_t l = 0; l < layers; ++l)
+                for (size_t i = 0; i < c.items.size(); ++i) {
+                    // Everything from `start` on holds huge numbers: a new row that is
+                    // not stored, or a read beyond the sequence, would show.
+                    const size_t len = c.items[i].first + c.items[i].second + 2;
+                    Matrix k = random_matrix(len, c.kv * c.hd, unsigned(100 + 10 * l + i));
+                    Matrix v = random_matrix(len, c.kv * c.hd, unsigned(200 + 10 * l + i));
+                    for (size_t r = c.items[i].first; r < len; ++r)
+                        for (size_t j = 0; j < v.cols; ++j) k.row(r)[j] = v.row(r)[j] = 1e6f;
+                    in.caches.push_back({to(b, k), to(b, v)});
+                }
+            const Matrix q = random_matrix(rows, c.heads * c.hd, 11, 2.0f);
+            const Matrix k = random_matrix(rows, c.kv * c.hd, 12), v = random_matrix(rows, c.kv * c.hd, 13);
+            out[d] = b.download(b.attention(to(b, q), to(b, k), to(b, v), in, layer, {c.heads, c.kv, c.hd}));
+            for (const StepInputs::Cache& cache : in.caches) {
+                stored[d].push_back(b.download(cache.k));
+                stored[d].push_back(b.download(cache.v));
+            }
         }
-        std::vector<AttentionSpan> cs, gs;
-        size_t row = 0;
-        for (size_t i = 0; i < c.spans.size(); ++i) {
-            cs.push_back({row, c.spans[i].second, c.spans[i].first, &ck[i], &cv[i]});
-            gs.push_back({row, c.spans[i].second, c.spans[i].first, &gk[i], &gv[i]});
-            row += c.spans[i].second;
-        }
-        const AttentionShape shape{c.heads, c.kv, c.hd};
-        expect_close(gpu()->download(gpu()->attention(to(*gpu(), q), gs, shape)),
-                     cpu_backend()->download(cpu_backend()->attention(to(*cpu_backend(), q), cs, shape)), 3e-5f);
+        expect_close(out[1], out[0], 3e-5f);
+        for (size_t i = 0; i < stored[0].size(); ++i) EXPECT_EQ(stored[1][i].data, stored[0][i].data) << i;
     }
 }
 
@@ -243,6 +268,38 @@ TEST(CudaModel, PiecesBatchesAndCopiedCaches) {
     }
     expect_close(model.forward(rest, copy, true), wa, 1e-4f);  // ca moved on; the copy did not
     expect_close(model.forward(rest, restored, true), wa, 1e-4f);
+}
+
+// Decode steps are recorded once and replayed. One recording must serve
+// different sequences, growing contexts, batches whose members change, and
+// must not be disturbed by other work in between.
+TEST(CudaModel, ReplayedStepsMatchTheCpu) {
+    WeightFile weights(test::kTinyModel);
+    const Model on_gpu(weights, gpu()), on_cpu(weights);
+    const int32_t vocab = static_cast<int32_t>(on_gpu.config().vocab_size);
+    struct Pair { KVCache g, c; };
+    std::vector<Pair> seqs;
+    for (int s = 0; s < 4; ++s) {
+        seqs.push_back({KVCache(on_gpu.config(), 40, gpu()), KVCache(on_cpu.config(), 40)});
+        std::vector<int32_t> prompt;
+        for (int i = 0; i <= 3 * s; ++i) prompt.push_back((i * 7 + s) % vocab);
+        expect_close(on_gpu.forward(prompt, seqs.back().g, true), on_cpu.forward(prompt, seqs.back().c, true), 1e-4f);
+    }
+    int32_t next = 1;
+    for (const std::vector<int>& batch : std::vector<std::vector<int>>{
+             {0}, {1}, {0}, {0, 1}, {2, 3}, {3, 0}, {1}, {0, 1, 2, 3}, {3}, {2, 1}, {0, 1, 2, 3}}) {
+        std::vector<int32_t> ids;
+        for (size_t i = 0; i < batch.size(); ++i) ids.push_back(next = (next * 31 + 7) % vocab);
+        std::vector<BatchItem> gi, ci;
+        for (size_t i = 0; i < batch.size(); ++i) {
+            gi.push_back({&ids[i], 1, &seqs[size_t(batch[i])].g});
+            ci.push_back({&ids[i], 1, &seqs[size_t(batch[i])].c});
+        }
+        expect_close(on_gpu.forward_batch(gi), on_cpu.forward_batch(ci), 1e-4f);
+        // Other work that takes and returns GPU memory of the same sizes.
+        KVCache other(on_gpu.config(), 40, gpu());
+        on_gpu.forward({5, 6, 7}, other, true);
+    }
 }
 
 TEST(CudaModel, RejectsWhatItCannotRun) {

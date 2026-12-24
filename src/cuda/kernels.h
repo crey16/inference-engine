@@ -24,13 +24,33 @@ void linear(const float* x, const WT* W, float* y, int rows, int in, int out, cu
 void rope(float* x, const int32_t* positions, const float* inv_freq, int rows, int cols,
           int head_dim, cudaStream_t stream);
 
-struct AttentionArgs {
-    const float* q;  // [n, n_heads * head_dim]: this span's rows
-    const float* k;  // [start + n, n_kv_heads * head_dim]
-    const float* v;
-    float* out;      // [n, n_heads * head_dim]
-    int n, start, n_heads, n_kv_heads, head_dim;
+// One sequence's KV cache for one layer, as the kernels see it.
+struct CachePtr {
+    float* k;  // [capacity, kv_dim]
+    float* v;
 };
-void attention(const AttentionArgs& args, cudaStream_t stream);
+
+// Which tokens are in a step. Everything here is read from GPU memory while
+// the kernels run, so a recorded step can be replayed with new contents.
+struct StepPtrs {
+    const int32_t* ids;        // [rows]
+    const int32_t* positions;  // [rows]
+    const int32_t* item;       // [rows]: which sequence the row belongs to
+    const CachePtr* caches;    // [layers * items]
+};
+
+struct AttentionArgs {
+    const float* q;           // [rows, n_heads * head_dim]
+    const float* k;           // [rows, n_kv_heads * head_dim]: the new keys and values
+    const float* v;
+    float* out;               // [rows, n_heads * head_dim]
+    const int32_t* positions; // [rows]
+    const int32_t* item;      // [rows]
+    const CachePtr* caches;   // [items]: this layer's
+    int rows, n_heads, n_kv_heads, head_dim;
+};
+// Stores k and v in the caches, then attends. Works for contexts of up to
+// `max_context` tokens (it sets how much shared memory each block gets).
+void attention(const AttentionArgs& args, int max_context, cudaStream_t stream);
 
 }  // namespace engine::cuda

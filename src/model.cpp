@@ -130,6 +130,7 @@ Model::Model(const WeightFile& file, std::shared_ptr<Backend> backend)
         inv_freq[i] = 1.0f / std::pow(config_.rope_theta, exponent);
     }
     inv_freq_ = backend_->upload(inv_freq.data(), 1, inv_freq.size());
+    recordings_ = backend_->new_recordings();
 }
 
 // REVIEW(attention): This function is the idea the whole field is built on.
@@ -142,30 +143,20 @@ Model::Model(const WeightFile& file, std::shared_ptr<Backend> backend)
 //   4. Output the weighted average of the values.
 // This is done n_heads times in parallel on separate slices of the vector, so
 // different heads can look for different things.
-Tensor Model::attention(const Tensor& x, const Layer& layer, size_t li,
-                        const std::vector<BatchItem>& items, const std::vector<size_t>& offsets,
-                        const std::vector<size_t>& starts,
-                        const std::vector<int32_t>& positions) const {
+Tensor Model::attention(const Tensor& x, const StepInputs& in, size_t li) const {
+    const Layer& layer = layers_[li];
     Tensor q = backend_->linear(x, layer.q_proj, config_.hidden_size);
     Tensor k = backend_->linear(x, layer.k_proj, kv_dim_);
     const Tensor v = backend_->linear(x, layer.v_proj, kv_dim_);
 
     // Position information enters here and only here. Positions are absolute,
     // so a token gets the same rotation whether it arrives alone or in a batch.
-    backend_->rope(q, head_dim_, positions, inv_freq_);
-    backend_->rope(k, head_dim_, positions, inv_freq_);
+    backend_->rope(q, head_dim_, in, inv_freq_);
+    backend_->rope(k, head_dim_, in, inv_freq_);
 
-    // Append the new keys and values to each sequence's cache, then attend
-    // over the whole cache (steps 2 to 4 above, in the backend).
-    std::vector<AttentionSpan> spans;
-    for (size_t b = 0; b < items.size(); ++b) {
-        KVCache& cache = *items[b].cache;
-        backend_->copy_rows(k, offsets[b], cache.k_[li], starts[b], items[b].n_ids);
-        backend_->copy_rows(v, offsets[b], cache.v_[li], starts[b], items[b].n_ids);
-        spans.push_back({offsets[b], items[b].n_ids, starts[b], &cache.k_[li], &cache.v_[li]});
-    }
-    const Tensor out =
-        backend_->attention(q, spans, {config_.n_heads, config_.n_kv_heads, head_dim_});
+    // Steps 2 to 4, over each sequence's whole cache including these tokens.
+    const Tensor out = backend_->attention(q, k, v, in, li,
+                                           {config_.n_heads, config_.n_kv_heads, head_dim_});
     return backend_->linear(out, layer.o_proj, config_.hidden_size);
 }
 
@@ -202,8 +193,8 @@ Matrix Model::forward_batch(const std::vector<BatchItem>& items) const {
 Matrix Model::run(const std::vector<BatchItem>& items, bool last_only,
                   std::vector<Matrix>* hidden_out) const {
     if (items.empty()) throw std::runtime_error("forward() needs at least one sequence");
-    std::vector<size_t> offsets, starts;  // first row of each item; its first position
-    size_t T = 0;
+    StepInputs in;
+    bool single_tokens = true;  // every item feeds one token, as in decode
     for (const BatchItem& item : items) {
         if (item.n_ids == 0) throw std::runtime_error("forward() needs at least one token");
         const KVCache& cache = *item.cache;
@@ -218,44 +209,42 @@ Matrix Model::run(const std::vector<BatchItem>& items, bool last_only,
         for (const BatchItem& other : items)
             if (&other != &item && other.cache == item.cache)
                 throw std::runtime_error("two batch items share a KV cache");
-        offsets.push_back(T);
-        starts.push_back(start);
-        T += item.n_ids;
-    }
-    const size_t H = config_.hidden_size;
-
-    std::vector<int32_t> ids, positions;  // of every row
-    for (size_t b = 0; b < items.size(); ++b)
-        for (size_t t = 0; t < items[b].n_ids; ++t) {
-            const int32_t id = items[b].ids[t];
+        in.items.push_back({in.ids.size(), item.n_ids, start});
+        for (size_t t = 0; t < item.n_ids; ++t) {
+            const int32_t id = item.ids[t];
             if (id < 0 || static_cast<uint32_t>(id) >= config_.vocab_size)
                 throw std::runtime_error("token id out of range");
-            ids.push_back(id);
-            positions.push_back(static_cast<int32_t>(starts[b] + t));
+            in.ids.push_back(id);
+            in.positions.push_back(static_cast<int32_t>(start + t));
         }
-
-    Tensor h = backend_->embed(embed_, ids, H);
-    if (hidden_out) hidden_out->push_back(backend_->download(h));
+        single_tokens = single_tokens && item.n_ids == 1;
+    }
+    for (size_t li = 0; li < layers_.size(); ++li)
+        for (const BatchItem& item : items) in.caches.push_back({item.cache->k_[li], item.cache->v_[li]});
 
     const float eps = config_.rms_norm_eps;
-    for (size_t li = 0; li < layers_.size(); ++li) {
-        const Layer& layer = layers_[li];
-        backend_->add(h, attention(backend_->rmsnorm(h, layer.attn_norm, eps), layer, li, items,
-                                   offsets, starts, positions));
-        backend_->add(h, mlp(backend_->rmsnorm(h, layer.mlp_norm, eps), layer));
+    auto body = [&]() -> Tensor {
+        Tensor h = backend_->embed(embed_, in, config_.hidden_size);
         if (hidden_out) hidden_out->push_back(backend_->download(h));
-    }
-    // Only once every layer has stored its keys and values.
-    for (size_t b = 0; b < items.size(); ++b) items[b].cache->len_ = starts[b] + items[b].n_ids;
-
-    if (last_only) {  // keep only each item's last row: the others need no logits
-        Tensor last = backend_->alloc(items.size(), H);
-        for (size_t b = 0; b < items.size(); ++b)
-            backend_->copy_rows(h, offsets[b] + items[b].n_ids - 1, last, b, 1);
-        h = last;
-    }
-    const Tensor normed = backend_->rmsnorm(h, final_norm_, eps);
-    return backend_->download(backend_->linear(normed, lm_head_, config_.vocab_size));
+        for (size_t li = 0; li < layers_.size(); ++li) {
+            const Layer& layer = layers_[li];
+            backend_->add(h, attention(backend_->rmsnorm(h, layer.attn_norm, eps), in, li));
+            backend_->add(h, mlp(backend_->rmsnorm(h, layer.mlp_norm, eps), layer));
+            if (hidden_out) hidden_out->push_back(backend_->download(h));
+        }
+        if (last_only && !single_tokens) {  // only each item's last row needs logits
+            Tensor last = backend_->alloc(items.size(), config_.hidden_size);
+            for (size_t b = 0; b < items.size(); ++b)
+                backend_->copy_rows(h, in.items[b].row + in.items[b].n - 1, last, b, 1);
+            h = last;
+        }
+        return backend_->linear(backend_->rmsnorm(h, final_norm_, eps), lm_head_, config_.vocab_size);
+    };
+    const bool may_record = single_tokens && !hidden_out;
+    Matrix logits = backend_->run_step(in, may_record ? recordings_.get() : nullptr, body);
+    // Only now that every layer has stored its keys and values.
+    for (const BatchItem& item : items) item.cache->len_ += item.n_ids;
+    return logits;
 }
 
 // REVIEW(prefill-decode): Generation with a cache has two phases.

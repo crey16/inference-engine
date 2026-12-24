@@ -136,9 +136,7 @@ private:
 
     Matrix run(const std::vector<BatchItem>& items, bool last_only,
                std::vector<Matrix>* hidden_out) const;
-    Tensor attention(const Tensor& x, const Layer& layer, size_t li,
-                     const std::vector<BatchItem>& items, const std::vector<size_t>& offsets,
-                     const std::vector<size_t>& starts, const std::vector<int32_t>& positions) const;
+    Tensor attention(const Tensor& x, const StepInputs& in, size_t li) const;
     Tensor mlp(const Tensor& x, const Layer& layer) const;
 
     std::shared_ptr<Backend> backend_;
@@ -150,6 +148,7 @@ private:
     Weight lm_head_;                // [vocab, hidden]; the same memory as embed_ if tied
     std::vector<Layer> layers_;
     Tensor inv_freq_;               // [1, head_dim / 2], for RoPE
+    std::shared_ptr<void> recordings_;  // the backend's recorded steps of this model
 };
 
 }  // namespace engine

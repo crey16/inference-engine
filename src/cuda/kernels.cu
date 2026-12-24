@@ -184,7 +184,8 @@ __global__ void rope_kernel(float* x, const int32_t* positions, const float* inv
 }
 
 // ---------------------------------------------------------------------------
-// Attention: one block per (head, new token).
+// Attention: first the new keys and values go into the caches, then one block
+// per (head, new token).
 //
 // REVIEW(gpu-attention): The block computes scores over all earlier positions,
 // their softmax, and the weighted sum of values, without leaving the GPU. Work
@@ -193,6 +194,17 @@ __global__ void rope_kernel(float* x, const int32_t* positions, const float* inv
 // between them, so a warp always reads consecutive numbers. The scores live in
 // shared memory, which limits the context to about 12,000 tokens.
 // ---------------------------------------------------------------------------
+__global__ void append_kernel(AttentionArgs a, size_t n) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int kv_dim = a.n_kv_heads * a.head_dim;
+    const int row = static_cast<int>(i / kv_dim);
+    const CachePtr c = a.caches[a.item[row]];
+    const size_t to = static_cast<size_t>(a.positions[row]) * kv_dim + i % kv_dim;
+    c.k[to] = a.k[i];
+    c.v[to] = a.v[i];
+}
+
 constexpr int kMaxLaneElems = 4;  // so head_dim can be at most 128
 
 __global__ void attention_kernel(AttentionArgs a) {
@@ -201,12 +213,13 @@ __global__ void attention_kernel(AttentionArgs a) {
     const int h = blockIdx.x, t = blockIdx.y;
     const int hd = a.head_dim, kv_dim = a.n_kv_heads * hd;
     const int kv_h = h / (a.n_heads / a.n_kv_heads);
-    const int ctx = a.start + t + 1;  // causal: positions 0 .. start + t
+    const int ctx = a.positions[t] + 1;  // causal: this position and all before it
+    const CachePtr cache = a.caches[a.item[t]];
     float* partial = shared;                  // [kWarps][hd]; also reduction scratch
     float* scores = shared + kWarps * hd;     // [ctx]
     const float* q = a.q + static_cast<size_t>(t) * a.n_heads * hd + h * hd;
-    const float* k = a.k + kv_h * hd;
-    const float* v = a.v + kv_h * hd;
+    const float* k = cache.k + kv_h * hd;
+    const float* v = cache.v + kv_h * hd;
 
     // 1. Scores: dot(q, key s) / sqrt(head_dim).
     const float scale = 1.0f / sqrtf(static_cast<float>(hd));
@@ -299,13 +312,15 @@ void rope(float* x, const int32_t* positions, const float* inv_freq, int rows, i
     check(cudaGetLastError(), "rope");
 }
 
-void attention(const AttentionArgs& a, cudaStream_t stream) {
+void attention(const AttentionArgs& a, int max_context, cudaStream_t stream) {
     if (a.head_dim > kMaxLaneElems * kWarp)
         throw std::runtime_error("CUDA attention: head_dim above 128 is not supported");
-    const size_t shared = sizeof(float) * (static_cast<size_t>(kWarps) * a.head_dim + a.start + a.n);
+    const size_t shared = sizeof(float) * (static_cast<size_t>(kWarps) * a.head_dim + max_context);
     if (shared > 48 * 1024)
         throw std::runtime_error("CUDA attention: the context is too long for shared memory");
-    attention_kernel<<<dim3(a.n_heads, a.n), kBlock, shared, stream>>>(a);
+    const size_t n = static_cast<size_t>(a.rows) * a.n_kv_heads * a.head_dim;
+    append_kernel<<<blocks_for(n), kBlock, 0, stream>>>(a, n);
+    attention_kernel<<<dim3(a.n_heads, a.rows), kBlock, shared, stream>>>(a);
     check(cudaGetLastError(), "attention");
 }
 

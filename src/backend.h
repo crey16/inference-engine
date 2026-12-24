@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -41,15 +42,20 @@ struct Weight {
     std::shared_ptr<void> storage;  // owns the copy; null if it still points into the file
 };
 
-// One sequence's part of an attention call: rows [row, row + n) of q belong to
-// it, at positions start, start + 1, ...; k and v are its cache for this layer
-// (already holding those positions).
-struct AttentionSpan {
-    size_t row;
-    size_t n;
-    size_t start;
-    const Tensor* k;
-    const Tensor* v;
+// Everything about one forward pass that is not a number computed in it: which
+// tokens, at which positions, and whose KV cache. Rows are the new tokens of
+// all sequences, one sequence after the other.
+struct StepInputs {
+    struct Item {      // one sequence
+        size_t row;    // its first row
+        size_t n;      // how many new tokens it has
+        size_t start;  // position of the first one = tokens already in its cache
+    };
+    struct Cache { Tensor k, v; };  // [capacity, kv_dim]
+    std::vector<Item> items;
+    std::vector<int32_t> ids;        // per row
+    std::vector<int32_t> positions;  // per row
+    std::vector<Cache> caches;       // caches[layer * items.size() + item]
 };
 
 struct AttentionShape {
@@ -81,19 +87,35 @@ public:
     // Makes a [rows, cols] weight matrix usable by this backend.
     virtual Weight place(WeightRef W, size_t rows, size_t cols) = 0;
 
+    // --- running a step ---
+    // Runs `body`, which computes one forward pass with the operations below,
+    // and returns its result. `body` must do the same operations, on tensors of
+    // the same shapes, whenever it is called with the same `recordings` and the
+    // same number of single-token items; only what is in `in` may differ. The
+    // CUDA backend uses that to record a step once and replay it.
+    // `recordings` belongs to one model (new_recordings()); null = never record.
+    virtual Matrix run_step(const StepInputs& in, void* recordings,
+                            const std::function<Tensor()>& body) {
+        (void)in, (void)recordings;
+        return download(body());
+    }
+    virtual std::shared_ptr<void> new_recordings() { return nullptr; }
+
     // --- the operations of the forward pass (see ops.h for the math) ---
-    virtual Tensor embed(const Weight& W, const std::vector<int32_t>& ids, size_t cols) = 0;
+    // One row per id in `in`: that row of W.
+    virtual Tensor embed(const Weight& W, const StepInputs& in, size_t cols) = 0;
     virtual void add(Tensor& a, const Tensor& b) = 0;            // a += b
     virtual void silu_mul(Tensor& gate, const Tensor& up) = 0;   // gate = silu(gate) * up
     virtual Tensor rmsnorm(const Tensor& x, const Tensor& weight, float eps) = 0;
     virtual Tensor linear(const Tensor& x, const Weight& W, size_t out_features) = 0;
-    // Rotates each head of each row in place; positions[r] is row r's position.
+    // Rotates each head of each row in place, by the row's position.
     // inv_freq is a [1, head_dim / 2] tensor; x.cols is a multiple of head_dim.
-    virtual void rope(Tensor& x, size_t head_dim, const std::vector<int32_t>& positions,
-                      const Tensor& inv_freq) = 0;
-    // Causal grouped-query attention of q over each span's cache, all heads.
-    virtual Tensor attention(const Tensor& q, const std::vector<AttentionSpan>& spans,
-                             const AttentionShape& shape) = 0;
+    virtual void rope(Tensor& x, size_t head_dim, const StepInputs& in, const Tensor& inv_freq) = 0;
+    // Stores the new keys and values (one row per new token) in each item's
+    // cache for this layer, then runs causal grouped-query attention of q over
+    // those caches, all heads.
+    virtual Tensor attention(const Tensor& q, const Tensor& k, const Tensor& v,
+                             const StepInputs& in, size_t layer, const AttentionShape& shape) = 0;
 };
 
 // The CPU backend. One shared instance: it has no state of its own.

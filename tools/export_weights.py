@@ -107,18 +107,26 @@ class Q4Tensor:
         return ((self.v.astype(np.float32) - 8) * self.d.astype(np.float32)).reshape(self.shape)
 
 
-class F16Tensor:
-    """A weight matrix to be stored as float16. Converted only while it is
-    written, so a large model never needs a second copy in memory."""
+class StoredAs:
+    """A weight matrix to be stored as float16, Q8_0 or Q4_0. Converted only
+    while it is written, so a large model never needs a second copy in memory."""
 
-    def __init__(self, arr: np.ndarray):
+    def __init__(self, arr: np.ndarray, dtype: int):
         self.arr = arr
+        self.dtype = dtype
         self.shape = arr.shape
         self.ndim = arr.ndim
-        self.nbytes = arr.size * 2
+        if dtype == DTYPE_F16:
+            self.nbytes = arr.size * 2
+        else:
+            if arr.ndim != 2 or arr.shape[1] % Q8_BLOCK:
+                raise ValueError(f"needs a 2-D tensor with rows a multiple of 32, got {arr.shape}")
+            self.nbytes = arr.size // Q8_BLOCK * (2 + (Q8_BLOCK if dtype == DTYPE_Q8_0 else Q8_BLOCK // 2))
 
     def tobytes(self) -> bytes:
-        return self.arr.astype("<f2").tobytes()
+        if self.dtype == DTYPE_F16:
+            return self.arr.astype("<f2").tobytes()
+        return (Q8Tensor if self.dtype == DTYPE_Q8_0 else Q4Tensor)(self.arr).tobytes()
 
 
 def dequantize_q4_0(raw: np.ndarray, shape) -> np.ndarray:
@@ -140,12 +148,8 @@ def write_container(path: Path, config_bytes: bytes, tensors: dict) -> None:
     """Write header, tensor table, then aligned tensor data."""
     entries = []
     for name, arr in tensors.items():
-        if isinstance(arr, Q8Tensor):
-            dtype = DTYPE_Q8_0
-        elif isinstance(arr, Q4Tensor):
-            dtype = DTYPE_Q4_0
-        elif isinstance(arr, F16Tensor):
-            dtype = DTYPE_F16
+        if isinstance(arr, StoredAs):
+            dtype = arr.dtype
         elif arr.dtype == np.float32:
             dtype = DTYPE_F32
         elif arr.dtype == np.int32:
@@ -184,8 +188,11 @@ def write_container(path: Path, config_bytes: bytes, tensors: dict) -> None:
             f.write(struct.pack("<QQ", offset, arr.nbytes))
         for (_, _, arr), offset in zip(entries, offsets):
             f.write(b"\x00" * (offset - f.tell()))
-            if isinstance(arr, (Q8Tensor, Q4Tensor, F16Tensor)):
-                f.write(arr.tobytes())
+            if isinstance(arr, StoredAs):
+                data = arr.tobytes()
+                if len(data) != arr.nbytes:
+                    raise RuntimeError(f"wrote {len(data)} bytes, expected {arr.nbytes}")
+                f.write(data)
             else:
                 f.write(np.ascontiguousarray(arr).astype(arr.dtype.newbyteorder("<")).tobytes())
 
@@ -384,11 +391,11 @@ def export_model(model, out_dir: Path, f16: bool = False, q8: bool = False, q4: 
         if values is not None and name in values:
             arr = values[name]
         if q4 and arr.ndim == 2:
-            tensors[name] = Q8Tensor(arr) if name in Q4_KEEP_Q8 else Q4Tensor(arr)
+            tensors[name] = StoredAs(arr, DTYPE_Q8_0 if name in Q4_KEEP_Q8 else DTYPE_Q4_0)
         elif q8 and arr.ndim == 2:
-            tensors[name] = Q8Tensor(arr)
+            tensors[name] = StoredAs(arr, DTYPE_Q8_0)
         else:
-            tensors[name] = F16Tensor(arr) if f16 and arr.ndim == 2 else arr
+            tensors[name] = StoredAs(arr, DTYPE_F16) if f16 and arr.ndim == 2 else arr
     write_container(out_dir / "model.bin", pack_config(cfg, tied), tensors)
     total = sum(int(np.prod(t.shape)) for t in tensors.values())
     print(f"model.bin: {len(tensors)} tensors, {total / 1e6:.1f}M parameters")

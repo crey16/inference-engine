@@ -12,6 +12,7 @@ endif()
 add_library(engine_core
   src/weights.cpp
   src/ops.cpp
+  src/backend.cpp
   src/model.cpp
   src/verify.cpp
   src/unicode.cpp

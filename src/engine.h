@@ -143,9 +143,12 @@ private:
 
 class Engine {
 public:
-    // A directory containing model.bin and tokenizer.bin.
-    explicit Engine(const std::string& model_dir);
-    Engine(const std::string& model_path, const std::string& tokenizer_path);
+    // A directory containing model.bin and tokenizer.bin. The math runs on
+    // `backend` (see make_backend in backend.h).
+    explicit Engine(const std::string& model_dir,
+                    std::shared_ptr<Backend> backend = cpu_backend());
+    Engine(const std::string& model_path, const std::string& tokenizer_path,
+           std::shared_ptr<Backend> backend = cpu_backend());
 
     // REVIEW(api-state): All per-request state lives in a Sequence; the
     // weights are shared and read-only. What is NOT per-request is the thread

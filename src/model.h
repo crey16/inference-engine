@@ -3,8 +3,10 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <vector>
 
+#include "backend.h"
 #include "ops.h"
 #include "sampler.h"
 #include "tensor.h"
@@ -23,8 +25,18 @@ namespace engine {
 // attention (3 kv heads instead of 9) makes this 3x smaller.
 class KVCache {
 public:
-    // Room for `capacity` tokens. Memory is allocated up front.
-    KVCache(const ModelConfig& config, size_t capacity);
+    // Room for `capacity` tokens. Memory is allocated up front, by the backend
+    // of the model it will be used with (Model::backend()).
+    KVCache(const ModelConfig& config, size_t capacity,
+            std::shared_ptr<Backend> backend = cpu_backend());
+    // REVIEW(deep-copy): Copying a Tensor only copies its handle, so the
+    // default copy of a cache would share memory with the original and the two
+    // would overwrite each other. Copying a cache therefore copies the numbers.
+    // Moving one just hands over the handles.
+    KVCache(const KVCache& other);
+    KVCache& operator=(const KVCache& other);
+    KVCache(KVCache&&) = default;
+    KVCache& operator=(KVCache&&) = default;
 
     size_t size() const { return len_; }          // tokens stored so far
     size_t capacity() const { return capacity_; }
@@ -40,10 +52,11 @@ public:
 private:
     friend class Model;
     KVCache() = default;  // empty; only for prefix()
+    std::shared_ptr<Backend> backend_;
     size_t capacity_ = 0;
     size_t len_ = 0;
-    std::vector<Matrix> k_;  // per layer: [capacity, kv_dim], rows are positions
-    std::vector<Matrix> v_;
+    std::vector<Tensor> k_;  // per layer: [capacity, kv_dim], rows are positions
+    std::vector<Tensor> v_;
 };
 
 // One sequence in a batched forward pass: its new tokens and its own cache.
@@ -55,10 +68,12 @@ struct BatchItem {
 
 class Model {
 public:
-    // Keeps pointers into `weights`, which must outlive the Model.
-    explicit Model(const WeightFile& weights);
+    // Keeps pointers into `weights`, which must outlive the Model. All math
+    // runs on `backend`; a GPU backend copies the weights to its own memory.
+    explicit Model(const WeightFile& weights, std::shared_ptr<Backend> backend = cpu_backend());
 
     const ModelConfig& config() const { return config_; }
+    const std::shared_ptr<Backend>& backend() const { return backend_; }
 
     // Runs the full forward pass over `ids`.
     //
@@ -108,32 +123,33 @@ public:
 
 private:
     struct Layer {
-        const float* attn_norm;   // [hidden]
-        WeightRef q_proj;      // [hidden, hidden]
-        WeightRef k_proj;      // [kv_dim, hidden]
-        WeightRef v_proj;      // [kv_dim, hidden]
-        WeightRef o_proj;      // [hidden, hidden]
-        const float* mlp_norm;    // [hidden]
-        WeightRef gate_proj;   // [intermediate, hidden]
-        WeightRef up_proj;     // [intermediate, hidden]
-        WeightRef down_proj;   // [hidden, intermediate]
+        Tensor attn_norm;   // [1, hidden]
+        Weight q_proj;      // [hidden, hidden]
+        Weight k_proj;      // [kv_dim, hidden]
+        Weight v_proj;      // [kv_dim, hidden]
+        Weight o_proj;      // [hidden, hidden]
+        Tensor mlp_norm;    // [1, hidden]
+        Weight gate_proj;   // [intermediate, hidden]
+        Weight up_proj;     // [intermediate, hidden]
+        Weight down_proj;   // [hidden, intermediate]
     };
 
     Matrix run(const std::vector<BatchItem>& items, bool last_only,
                std::vector<Matrix>* hidden_out) const;
-    Matrix attention(const Matrix& x, const Layer& layer, size_t li,
+    Tensor attention(const Tensor& x, const Layer& layer, size_t li,
                      const std::vector<BatchItem>& items, const std::vector<size_t>& offsets,
-                     const std::vector<size_t>& starts) const;
-    Matrix mlp(const Matrix& x, const Layer& layer) const;
+                     const std::vector<size_t>& starts, const std::vector<int32_t>& positions) const;
+    Tensor mlp(const Tensor& x, const Layer& layer) const;
 
+    std::shared_ptr<Backend> backend_;
     ModelConfig config_;
     size_t head_dim_;
     size_t kv_dim_;                 // n_kv_heads * head_dim
-    WeightRef embed_;               // [vocab, hidden], float32 or float16
-    const float* final_norm_;       // [hidden]
-    WeightRef lm_head_;             // [vocab, hidden]; equals embed_ if tied
+    Weight embed_;                  // [vocab, hidden]
+    Tensor final_norm_;             // [1, hidden]
+    Weight lm_head_;                // [vocab, hidden]; the same memory as embed_ if tied
     std::vector<Layer> layers_;
-    std::vector<float> inv_freq_;   // [head_dim / 2], for RoPE
+    Tensor inv_freq_;               // [1, head_dim / 2], for RoPE
 };
 
 }  // namespace engine

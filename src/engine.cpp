@@ -22,15 +22,16 @@ const char* to_string(FinishReason reason) {
     return "unknown";
 }
 
-Engine::Engine(const std::string& model_dir)
-    : Engine(model_dir + "/model.bin", model_dir + "/tokenizer.bin") {}
+Engine::Engine(const std::string& model_dir, std::shared_ptr<Backend> backend)
+    : Engine(model_dir + "/model.bin", model_dir + "/tokenizer.bin", std::move(backend)) {}
 
 // REVIEW(member-init-order): Members are constructed in the order they are
 // DECLARED in the class, not the order written here. model_ keeps pointers
 // into weights_, so weights_ must be declared (and therefore built) first,
 // and it is destroyed last.
-Engine::Engine(const std::string& model_path, const std::string& tokenizer_path)
-    : weights_(model_path), model_(weights_), tokenizer_(tokenizer_path) {
+Engine::Engine(const std::string& model_path, const std::string& tokenizer_path,
+               std::shared_ptr<Backend> backend)
+    : weights_(model_path), model_(weights_, std::move(backend)), tokenizer_(tokenizer_path) {
     if (tokenizer_.vocab_size() < model_.config().vocab_size)
         throw std::runtime_error("tokenizer has fewer tokens than the model");
 }
@@ -51,7 +52,7 @@ Sequence::Sequence(const Engine& engine, GenerateRequest request)
     : engine_(engine),
       req_(std::move(request)),
       sampler_(req_.sampling),
-      cache_(engine.model().config(), 1) {
+      cache_(engine.model().config(), 1, engine.model().backend()) {
     const Tokenizer& tok = engine_.tokenizer();
     result_.prompt_ids = prompt_ids_of(tok, req_);
     if (result_.prompt_ids.empty()) throw std::runtime_error("the prompt is empty");
@@ -75,7 +76,7 @@ Sequence::Sequence(const Engine& engine, GenerateRequest request)
     const size_t n_prompt = result_.prompt_ids.size();
     if (n_prompt + max_steps_ > cfg.max_position_embeddings)
         throw std::runtime_error("prompt plus max_tokens is longer than the model supports");
-    cache_ = KVCache(cfg, n_prompt + max_steps_);
+    cache_ = KVCache(cfg, n_prompt + max_steps_, engine_.model().backend());
     size_t reused = 0;
     if (PrefixCache* pc = engine_.prefix_cache())  // keep at least one token to compute
         reused = pc->restore(result_.prompt_ids, n_prompt - 1, cache_);

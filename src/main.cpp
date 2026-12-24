@@ -16,6 +16,7 @@
 #include <exception>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <random>
 #include <algorithm>
 #include <cstdlib>
@@ -53,6 +54,28 @@ static size_t default_threads() {
     return n > 0 ? n : 1;
 }
 using engine::WeightFile;
+
+// The device every command runs the model on: --device cpu (default) or cuda.
+static std::string g_device = "cpu";
+static std::shared_ptr<engine::Backend> device() {
+    static const std::shared_ptr<engine::Backend> backend = engine::make_backend(g_device);
+    return backend;
+}
+
+// Removes "--device X" from the arguments, so each command does not have to
+// parse it again.
+static void take_device_option(int& argc, char** argv) {
+    int out = 1;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--device") {
+            if (i + 1 >= argc) throw std::runtime_error("--device needs a value (cpu or cuda)");
+            g_device = argv[++i];
+        } else {
+            argv[out++] = argv[i];
+        }
+    }
+    argc = out;
+}
 
 static int inspect(const std::string& path) {
     WeightFile file(path);
@@ -112,7 +135,7 @@ static int inspect(const std::string& path) {
 static int verify_cmd(const std::string& model_path, const std::string& reference_path) {
     WeightFile weights(model_path);
     WeightFile reference(reference_path);
-    engine::Model model(weights);
+    engine::Model model(weights, device());
 
     const auto start = std::chrono::steady_clock::now();
     engine::VerifyReport report = engine::verify(model, reference, engine::kGreedyTokens);
@@ -159,7 +182,7 @@ static int tokenize_cmd(const std::string& tokenizer_path, const std::string& te
 
 static int generate_cmd(const std::string& dir, engine::GenerateRequest req) {
     engine::Sampler check(req.sampling);  // rejects bad settings before the model loads
-    const engine::Engine eng(dir);
+    const engine::Engine eng(dir, device());
 
     std::printf("%s", req.messages.empty() ? req.prompt.c_str() : engine::format_chat(req.messages).c_str());
     std::fflush(stdout);
@@ -278,7 +301,7 @@ static int serve_cmd(int argc, char** argv) {
     if (opt.host != "127.0.0.1" && opt.api_key.empty())
         std::fprintf(stderr, "warning: listening on %s without an API key; anyone who can reach "
                              "this address can use the model (see --api-key-env)\n", opt.host.c_str());
-    engine::Engine eng(argv[2]);
+    engine::Engine eng(argv[2], device());
     eng.enable_prefix_cache(prefix_cache_mb << 20);
     // Read every weight once so the first request does not pay for loading
     // the file from disk (measured: 2.6 s cold vs 0.56 s warm on 1.7B).
@@ -319,7 +342,7 @@ static int compare_cmd(int argc, char** argv) {
     std::vector<int32_t> ids = tok.encode(text);
     if (ids.size() > max_tokens) ids.resize(max_tokens);
     engine::WeightFile wa(dir_a + "/model.bin"), wb(dir_b + "/model.bin");
-    const engine::Model ma(wa), mb(wb);
+    const engine::Model ma(wa, device()), mb(wb, device());
     const engine::CompareReport r = engine::compare_models(ma, mb, ids);
     std::printf("%zu positions\n", r.positions);
     std::printf("perplexity   A %.4f | B %.4f (%+.2f%%)\n", r.perplexity_a, r.perplexity_b,
@@ -333,7 +356,7 @@ static int compare_cmd(int argc, char** argv) {
 // are processed in one pass, then every step makes one token for each.
 static int bench_batch(const std::string& dir, size_t n_prompt, size_t n_gen, size_t runs,
                        size_t batch) {
-    const engine::Engine eng(dir);
+    const engine::Engine eng(dir, device());
     const std::vector<int32_t> text = eng.tokenizer().encode(
         "The quick brown fox jumps over the lazy dog while the sun sets slowly behind the hills. ");
     std::vector<engine::GenerateRequest> reqs(batch);
@@ -383,7 +406,7 @@ static int bench_cmd(int argc, char** argv) {
     if (batch > 1) return bench_batch(dir, n_prompt, n_gen, runs, batch);
 
     WeightFile weights(dir + "/model.bin");
-    engine::Model model(weights);
+    engine::Model model(weights, device());
     engine::Tokenizer tok(dir + "/tokenizer.bin");
 
     // A prompt of exactly n_prompt tokens: ordinary English, repeated.
@@ -403,7 +426,7 @@ static int bench_cmd(int argc, char** argv) {
 
     // One run with the cache: returns {prefill seconds, decode seconds}.
     auto cached_run = [&]() {
-        engine::KVCache cache(model.config(), n_prompt + n_gen);
+        engine::KVCache cache(model.config(), n_prompt + n_gen, model.backend());
         engine::Sampler greedy(engine::SamplerConfig{});
         const auto t0 = Clock::now();
         engine::Matrix logits = model.forward(prompt, cache, /*last_only=*/true);
@@ -451,6 +474,7 @@ static int bench_cmd(int argc, char** argv) {
 
 int main(int argc, char** argv) {
     try {
+        take_device_option(argc, argv);
         const std::string cmd = argc > 1 ? argv[1] : "";
         engine::set_num_threads(default_threads());  // --threads overrides
         if (cmd == "inspect" && argc == 3) return inspect(argv[2]);
@@ -477,6 +501,7 @@ int main(int argc, char** argv) {
                  "       engine compare <model dir A> <model dir B> <text file> [--tokens N]\n"
                  "       engine serve <model dir> [--host IP] [--port N] [--max-batch B] [--max-waiting N]\n"
                  "                    [--prefix-cache-mb MB] [--api-key-env VAR] [--threads N]\n"
+                 "  Every command that runs the model also takes --device cpu|cuda (default cpu).\n"
                  "  Threads default to the number of performance cores.\n");
     return 2;
 }

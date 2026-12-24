@@ -12,16 +12,20 @@ namespace {
 float max_abs_diff(const Matrix& ours, const TensorView& ref) {
     if (ref.shape.size() != 2 || ref.shape[0] != ours.rows || ref.shape[1] != ours.cols)
         throw std::runtime_error("reference tensor has a different shape");
-    const float* r = ref.f32();
-    float worst = 0.0f;
-    for (size_t i = 0; i < ours.data.size(); ++i) {
-        const float d = std::fabs(ours.data[i] - r[i]);
-        if (!(d <= worst)) worst = d;  // also catches NaN
-    }
-    return worst;
+    return max_abs_diff(ours.data.data(), ref.f32(), ours.data.size());
 }
 
 }  // namespace
+
+float max_abs_diff(const float* a, const float* b, size_t n) {
+    float worst = 0.0f;
+    for (size_t i = 0; i < n; ++i) {
+        const float d = std::fabs(a[i] - b[i]);
+        if (std::isnan(d)) return d;
+        worst = std::max(worst, d);
+    }
+    return worst;
+}
 
 bool VerifyReport::passed(float logit_tolerance) const {
     if (prompts.empty()) return false;
@@ -71,7 +75,8 @@ VerifyReport verify(const Model& model, const WeightFile& reference, size_t gree
             ++pr.greedy_matched;
         }
 
-        if (!(pr.max_logit_diff <= report.max_logit_diff)) report.max_logit_diff = pr.max_logit_diff;
+        if (!std::isnan(report.max_logit_diff) && !(pr.max_logit_diff <= report.max_logit_diff))
+            report.max_logit_diff = pr.max_logit_diff;
         report.prompts.push_back(std::move(pr));
     }
     return report;

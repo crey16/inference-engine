@@ -17,6 +17,14 @@ constexpr float kLogitTolerance = 1e-2f;
 // Generated tokens compared per prompt (the reference has 32).
 constexpr size_t kGreedyTokens = 32;
 
+// The largest |a[i] - b[i]|, or NaN if any difference is NaN.
+//
+// REVIEW(nan-compare): Every comparison with NaN is false, so the usual
+// "if (d > worst) worst = d" silently skips NaN, and a loop that does store one
+// can overwrite it with the next ordinary value. A check that must not miss
+// NaN has to stop at the first one.
+float max_abs_diff(const float* a, const float* b, size_t n);
+
 struct PromptReport {
     size_t n_tokens = 0;
     float max_logit_diff = 0.0f;      // largest |ours - reference| over all logits

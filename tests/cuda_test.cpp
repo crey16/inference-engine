@@ -40,14 +40,7 @@ Tensor to(Backend& b, const Matrix& m) { return b.upload(m.data.data(), m.rows, 
 void expect_close(const Matrix& got, const Matrix& want, float tolerance) {
     ASSERT_EQ(got.rows, want.rows);
     ASSERT_EQ(got.cols, want.cols);
-    float worst = 0.0f;
-    size_t at = 0;
-    for (size_t i = 0; i < got.data.size(); ++i) {
-        const float d = std::fabs(got.data[i] - want.data[i]);
-        if (!(d <= worst)) { worst = d; at = i; }  // also catches NaN
-    }
-    EXPECT_LE(worst, tolerance) << "at row " << at / got.cols << " col " << at % got.cols << ": got "
-                                << got.data[at] << ", want " << want.data[at];
+    EXPECT_LE(max_abs_diff(got.data.data(), want.data.data(), got.data.size()), tolerance);
 }
 
 std::vector<uint16_t> to_halves(const Matrix& m) {

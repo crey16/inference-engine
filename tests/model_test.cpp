@@ -1,6 +1,8 @@
 // End-to-end tests of the forward pass on the tiny random model.
 #include <gtest/gtest.h>
 
+#include <cmath>
+
 #include <algorithm>
 #include <stdexcept>
 #include <vector>
@@ -195,6 +197,17 @@ TEST_F(TinyModel, RejectsBadInput) {
     EXPECT_THROW(model_->forward({}), std::runtime_error);
     EXPECT_THROW(model_->forward({1, 2, 320}), std::runtime_error);  // vocab is 0..319
     EXPECT_THROW(model_->forward({-1}), std::runtime_error);
+}
+
+TEST(MaxAbsDiff, FindsTheLargestAndNeverMissesNaN) {
+    const std::vector<float> a = {1.0f, -2.0f, 3.0f, 4.0f};
+    EXPECT_EQ(max_abs_diff(a.data(), std::vector<float>{1.0f, 1.0f, 3.5f, 4.0f}.data(), 4), 3.0f);
+    for (size_t at = 0; at < a.size(); ++at) {  // first, middle or last
+        std::vector<float> b = {1.0f, 1.0f, 3.5f, 4.0f};
+        b[at] = std::nanf("");
+        EXPECT_TRUE(std::isnan(max_abs_diff(a.data(), b.data(), 4))) << at;
+        EXPECT_TRUE(std::isnan(max_abs_diff(b.data(), a.data(), 4))) << at;
+    }
 }
 
 }  // namespace

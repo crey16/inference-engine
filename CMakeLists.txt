@@ -29,7 +29,24 @@ add_library(engine_core
 target_include_directories(engine_core PUBLIC src)
 find_package(Threads REQUIRED)
 target_link_libraries(engine_core PUBLIC Threads::Threads)
-target_compile_options(engine_core PUBLIC -Wall -Wextra -Wpedantic)
+target_compile_options(engine_core PUBLIC $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic>)
+
+# REVIEW(cuda-build): Off by default, so the project builds on machines without
+# an NVIDIA GPU (the Mac). When on, .cu files go through nvcc, which splits
+# each into GPU code and ordinary C++. "86" is the RTX 3070's compute
+# capability: nvcc generates machine code for exactly that generation.
+option(ENGINE_CUDA "Build the CUDA backend (needs the CUDA toolkit)" OFF)
+if(ENGINE_CUDA)
+  if(NOT CMAKE_CUDA_ARCHITECTURES)
+    set(CMAKE_CUDA_ARCHITECTURES 86)
+  endif()
+  enable_language(CUDA)
+  set(CMAKE_CUDA_STANDARD 17)
+  find_package(CUDAToolkit REQUIRED)
+  target_sources(engine_core PRIVATE src/cuda/cuda_backend.cpp src/cuda/kernels.cu)
+  target_compile_definitions(engine_core PRIVATE ENGINE_CUDA)
+  target_link_libraries(engine_core PRIVATE CUDA::cudart)
+endif()
 
 add_executable(engine src/main.cpp)
 target_link_libraries(engine PRIVATE engine_core)
@@ -73,6 +90,9 @@ if(ENGINE_BUILD_TESTS)
     tests/batch_test.cpp
     tests/json_test.cpp
     tests/server_test.cpp)
+  if(ENGINE_CUDA)
+    target_sources(engine_tests PRIVATE tests/cuda_test.cpp)
+  endif()
   target_link_libraries(engine_tests PRIVATE engine_core GTest::gtest_main)
   target_compile_definitions(engine_tests PRIVATE ENGINE_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
   gtest_discover_tests(engine_tests)

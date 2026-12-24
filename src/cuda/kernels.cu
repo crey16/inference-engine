@@ -1,0 +1,317 @@
+// The GPU kernels: the math of ops.h, written for thousands of threads.
+// See docs/cuda.md.
+//
+// REVIEW(gpu-threads): A kernel is a function that very many threads run at
+// once, each with its own index. Threads are grouped:
+//   warp  = 32 threads that execute the same instruction together. One thread
+//           of a warp is a "lane". This is the unit the hardware schedules.
+//   block = some warps (here 8, so 256 threads) that run on one "streaming
+//           multiprocessor" (SM) and can share fast memory and wait for each
+//           other. The RTX 3070 has 46 SMs.
+//   grid  = all blocks of one launch. Blocks run in any order and cannot wait
+//           for each other, so each must be independent.
+#include "kernels.h"
+
+#include <cuda_fp16.h>
+
+#include <stdexcept>
+#include <string>
+
+namespace engine::cuda {
+
+void check(cudaError_t err, const char* what) {
+    if (err != cudaSuccess)
+        throw std::runtime_error(std::string("CUDA: ") + what + ": " + cudaGetErrorString(err));
+}
+
+namespace {
+
+constexpr int kWarp = 32;
+constexpr int kBlock = 256;               // threads per block
+constexpr int kWarps = kBlock / kWarp;
+
+template <typename T>
+T div_up(T a, T b) { return (a + b - 1) / b; }
+
+__device__ __forceinline__ float to_f32(float v) { return v; }
+__device__ __forceinline__ float to_f32(uint16_t v) {
+    return __half2float(*reinterpret_cast<const __half*>(&v));
+}
+
+// ---------------------------------------------------------------------------
+// Elementwise kernels: one thread per number.
+//
+// REVIEW(launch): `kernel<<<grid, block, shared bytes, stream>>>(args)` queues
+// the kernel. The grid is rounded up to whole blocks, so the threads past the
+// end must do nothing: that is the `if (i < n)` in every kernel.
+// ---------------------------------------------------------------------------
+template <typename WT>
+__global__ void embed_kernel(const WT* W, const int32_t* ids, float* out, int cols, size_t n) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = to_f32(W[static_cast<size_t>(ids[i / cols]) * cols + i % cols]);
+}
+
+__global__ void add_kernel(float* a, const float* b, size_t n) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) a[i] += b[i];
+}
+
+__global__ void silu_mul_kernel(float* gate, const float* up, size_t n) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) gate[i] = gate[i] / (1.0f + expf(-gate[i])) * up[i];
+}
+
+// ---------------------------------------------------------------------------
+// Reductions: many numbers to one.
+// ---------------------------------------------------------------------------
+struct Sum { __device__ float operator()(float a, float b) const { return a + b; } };
+struct Max { __device__ float operator()(float a, float b) const { return fmaxf(a, b); } };
+
+// REVIEW(warp-reduction): Lanes of a warp can read each other's registers
+// ("shuffle"). Each step adds the value from `s` lanes further on, for s = 16,
+// 8, 4, 2, 1, so after 5 steps lane 0 holds the total of 32 values. A loop
+// would take 31. Only lane 0's result is meaningful.
+template <typename Op>
+__device__ __forceinline__ float warp_reduce(float v, Op op) {
+    for (int s = kWarp / 2; s > 0; s /= 2) v = op(v, __shfl_down_sync(0xffffffffu, v, s));
+    return v;
+}
+
+// REVIEW(shared-memory): Shared memory is a small, fast memory (at most 48 KB
+// per block by default) that all threads of a block see. Here each warp leaves
+// its result there and the first warp combines them. __syncthreads() makes
+// every thread wait until all have arrived: without it a thread could read a
+// slot before its owner has written it. `scratch` needs kWarps floats. Every
+// thread gets the result.
+template <typename Op>
+__device__ __forceinline__ float block_reduce(float v, float* scratch, Op op) {
+    const int lane = threadIdx.x % kWarp, warp = threadIdx.x / kWarp;
+    v = warp_reduce(v, op);
+    if (lane == 0) scratch[warp] = v;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float r = scratch[0];
+        for (int w = 1; w < kWarps; ++w) r = op(r, scratch[w]);
+        scratch[0] = r;
+    }
+    __syncthreads();
+    const float result = scratch[0];
+    __syncthreads();  // so the caller may reuse scratch
+    return result;
+}
+
+// One block per row.
+__global__ void rmsnorm_kernel(const float* x, const float* weight, float* y, int cols, float eps) {
+    __shared__ float scratch[kWarps];
+    const float* in = x + static_cast<size_t>(blockIdx.x) * cols;
+    float* out = y + static_cast<size_t>(blockIdx.x) * cols;
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < cols; i += kBlock) sum += in[i] * in[i];
+    sum = block_reduce(sum, scratch, Sum{});
+    const float scale = 1.0f / sqrtf(sum / static_cast<float>(cols) + eps);
+    for (int i = threadIdx.x; i < cols; i += kBlock) out[i] = in[i] * scale * weight[i];
+}
+
+// ---------------------------------------------------------------------------
+// Matrix multiply, for a few tokens at a time (decode).
+//
+// REVIEW(coalescing): One warp computes one output: the dot product of a row
+// of W with each of R token vectors. The 32 lanes read 4 consecutive weights
+// each, so the warp reads 128 consecutive weights with one instruction, which
+// the hardware turns into a few full-width memory transfers. If each lane read
+// a different row instead, the same instruction would touch 32 separate places
+// and waste most of every transfer. Decode speed is memory speed, so this
+// layout is what matters most in this file.
+//
+// R > 1 serves several sequences at once: each weight is read once and used R
+// times.
+// ---------------------------------------------------------------------------
+struct F4 { float v[4]; };
+__device__ __forceinline__ F4 load4(const float* p) {
+    const float4 f = *reinterpret_cast<const float4*>(p);
+    return {{f.x, f.y, f.z, f.w}};
+}
+__device__ __forceinline__ F4 load4(const uint16_t* p) {
+    const uint2 u = *reinterpret_cast<const uint2*>(p);
+    const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&u.x));
+    const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&u.y));
+    return {{a.x, a.y, b.x, b.y}};
+}
+
+template <typename WT, int R>
+__global__ void matvec_kernel(const float* x, const WT* W, float* y, int in, int out) {
+    const int lane = threadIdx.x % kWarp;
+    const int o = blockIdx.x * kWarps + threadIdx.x / kWarp;
+    if (o >= out) return;
+    const WT* w = W + static_cast<size_t>(o) * in;
+    float acc[R] = {};
+    if (in % 4 == 0) {
+        for (int i = 4 * lane; i < in; i += 4 * kWarp) {
+            const F4 a = load4(w + i);
+            for (int r = 0; r < R; ++r) {
+                const F4 b = load4(x + static_cast<size_t>(r) * in + i);
+                for (int k = 0; k < 4; ++k) acc[r] += a.v[k] * b.v[k];
+            }
+        }
+    } else {  // 4-wide loads need aligned rows; no real model takes this path
+        for (int i = lane; i < in; i += kWarp)
+            for (int r = 0; r < R; ++r) acc[r] += to_f32(w[i]) * x[static_cast<size_t>(r) * in + i];
+    }
+    for (int r = 0; r < R; ++r) {
+        const float total = warp_reduce(acc[r], Sum{});
+        if (lane == 0) y[static_cast<size_t>(r) * out + o] = total;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rotary position embedding: one thread per rotated pair. See apply_rope in
+// ops.cpp for the math.
+// ---------------------------------------------------------------------------
+__global__ void rope_kernel(float* x, const int32_t* positions, const float* inv_freq, int cols,
+                            int head_dim, size_t n_pairs) {
+    const size_t p = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (p >= n_pairs) return;
+    const int half = head_dim / 2;
+    const int row = static_cast<int>(p / (cols / 2));
+    const int in_row = static_cast<int>(p % (cols / 2));
+    const int head = in_row / half, i = in_row % half;
+    float* vec = x + static_cast<size_t>(row) * cols + head * head_dim;
+    float s, c;
+    sincosf(static_cast<float>(positions[row]) * inv_freq[i], &s, &c);
+    const float a = vec[i], b = vec[i + half];
+    vec[i] = a * c - b * s;
+    vec[i + half] = b * c + a * s;
+}
+
+// ---------------------------------------------------------------------------
+// Attention: one block per (head, new token).
+//
+// REVIEW(gpu-attention): The block computes scores over all earlier positions,
+// their softmax, and the weighted sum of values, without leaving the GPU. Work
+// is divided so memory reads stay coalesced: warp w takes positions w, w + 8,
+// w + 16, ..., and the 32 lanes of a warp split ONE key (or value) vector
+// between them, so a warp always reads consecutive numbers. The scores live in
+// shared memory, which limits the context to about 12,000 tokens.
+// ---------------------------------------------------------------------------
+constexpr int kMaxLaneElems = 4;  // so head_dim can be at most 128
+
+__global__ void attention_kernel(AttentionArgs a) {
+    extern __shared__ float shared[];
+    const int lane = threadIdx.x % kWarp, warp = threadIdx.x / kWarp;
+    const int h = blockIdx.x, t = blockIdx.y;
+    const int hd = a.head_dim, kv_dim = a.n_kv_heads * hd;
+    const int kv_h = h / (a.n_heads / a.n_kv_heads);
+    const int ctx = a.start + t + 1;  // causal: positions 0 .. start + t
+    float* partial = shared;                  // [kWarps][hd]; also reduction scratch
+    float* scores = shared + kWarps * hd;     // [ctx]
+    const float* q = a.q + static_cast<size_t>(t) * a.n_heads * hd + h * hd;
+    const float* k = a.k + kv_h * hd;
+    const float* v = a.v + kv_h * hd;
+
+    // 1. Scores: dot(q, key s) / sqrt(head_dim).
+    const float scale = 1.0f / sqrtf(static_cast<float>(hd));
+    float q_part[kMaxLaneElems] = {};
+    for (int i = lane, j = 0; i < hd; i += kWarp, ++j) q_part[j] = q[i];
+    for (int s = warp; s < ctx; s += kWarps) {
+        const float* key = k + static_cast<size_t>(s) * kv_dim;
+        float acc = 0.0f;
+        for (int i = lane, j = 0; i < hd; i += kWarp, ++j) acc += q_part[j] * key[i];
+        acc = warp_reduce(acc, Sum{});
+        if (lane == 0) scores[s] = acc * scale;
+    }
+    __syncthreads();
+
+    // 2. Softmax (subtracting the maximum keeps exp() from overflowing).
+    float m = -INFINITY;
+    for (int s = threadIdx.x; s < ctx; s += kBlock) m = fmaxf(m, scores[s]);
+    m = block_reduce(m, partial, Max{});
+    float sum = 0.0f;
+    for (int s = threadIdx.x; s < ctx; s += kBlock) {
+        scores[s] = expf(scores[s] - m);
+        sum += scores[s];
+    }
+    sum = block_reduce(sum, partial, Sum{});
+
+    // 3. Weighted sum of values: each warp over its own positions, then the
+    // warps' partial vectors are added up.
+    float acc[kMaxLaneElems] = {};
+    for (int s = warp; s < ctx; s += kWarps) {
+        const float* val = v + static_cast<size_t>(s) * kv_dim;
+        const float p = scores[s];
+        for (int i = lane, j = 0; i < hd; i += kWarp, ++j) acc[j] += p * val[i];
+    }
+    for (int i = lane, j = 0; i < hd; i += kWarp, ++j) partial[warp * hd + i] = acc[j];
+    __syncthreads();
+    if (threadIdx.x < hd) {
+        float total = 0.0f;
+        for (int w = 0; w < kWarps; ++w) total += partial[w * hd + threadIdx.x];
+        a.out[static_cast<size_t>(t) * a.n_heads * hd + h * hd + threadIdx.x] = total / sum;
+    }
+}
+
+unsigned blocks_for(size_t n) { return static_cast<unsigned>(div_up<size_t>(n, kBlock)); }
+
+}  // namespace
+
+template <typename WT>
+void embed(const WT* W, const int32_t* ids, float* out, int rows, int cols, cudaStream_t stream) {
+    const size_t n = static_cast<size_t>(rows) * cols;
+    embed_kernel<WT><<<blocks_for(n), kBlock, 0, stream>>>(W, ids, out, cols, n);
+    check(cudaGetLastError(), "embed");
+}
+
+void add(float* a, const float* b, size_t n, cudaStream_t stream) {
+    add_kernel<<<blocks_for(n), kBlock, 0, stream>>>(a, b, n);
+    check(cudaGetLastError(), "add");
+}
+
+void silu_mul(float* gate, const float* up, size_t n, cudaStream_t stream) {
+    silu_mul_kernel<<<blocks_for(n), kBlock, 0, stream>>>(gate, up, n);
+    check(cudaGetLastError(), "silu_mul");
+}
+
+void rmsnorm(const float* x, const float* weight, float* y, int rows, int cols, float eps,
+             cudaStream_t stream) {
+    rmsnorm_kernel<<<rows, kBlock, 0, stream>>>(x, weight, y, cols, eps);
+    check(cudaGetLastError(), "rmsnorm");
+}
+
+template <typename WT>
+void linear(const float* x, const WT* W, float* y, int rows, int in, int out, cudaStream_t stream) {
+    const int blocks = div_up(out, kWarps);
+    while (rows > 0) {  // the largest group of tokens there is a kernel for
+        int r;
+        if (rows >= 8) matvec_kernel<WT, 8><<<blocks, kBlock, 0, stream>>>(x, W, y, in, out), r = 8;
+        else if (rows >= 4) matvec_kernel<WT, 4><<<blocks, kBlock, 0, stream>>>(x, W, y, in, out), r = 4;
+        else if (rows >= 2) matvec_kernel<WT, 2><<<blocks, kBlock, 0, stream>>>(x, W, y, in, out), r = 2;
+        else matvec_kernel<WT, 1><<<blocks, kBlock, 0, stream>>>(x, W, y, in, out), r = 1;
+        x += static_cast<size_t>(r) * in;
+        y += static_cast<size_t>(r) * out;
+        rows -= r;
+    }
+    check(cudaGetLastError(), "linear");
+}
+
+void rope(float* x, const int32_t* positions, const float* inv_freq, int rows, int cols,
+          int head_dim, cudaStream_t stream) {
+    const size_t n = static_cast<size_t>(rows) * (cols / 2);
+    rope_kernel<<<blocks_for(n), kBlock, 0, stream>>>(x, positions, inv_freq, cols, head_dim, n);
+    check(cudaGetLastError(), "rope");
+}
+
+void attention(const AttentionArgs& a, cudaStream_t stream) {
+    if (a.head_dim > kMaxLaneElems * kWarp)
+        throw std::runtime_error("CUDA attention: head_dim above 128 is not supported");
+    const size_t shared = sizeof(float) * (static_cast<size_t>(kWarps) * a.head_dim + a.start + a.n);
+    if (shared > 48 * 1024)
+        throw std::runtime_error("CUDA attention: the context is too long for shared memory");
+    attention_kernel<<<dim3(a.n_heads, a.n), kBlock, shared, stream>>>(a);
+    check(cudaGetLastError(), "attention");
+}
+
+template void embed(const float*, const int32_t*, float*, int, int, cudaStream_t);
+template void embed(const uint16_t*, const int32_t*, float*, int, int, cudaStream_t);
+template void linear(const float*, const float*, float*, int, int, int, cudaStream_t);
+template void linear(const float*, const uint16_t*, float*, int, int, int, cudaStream_t);
+
+}  // namespace engine::cuda

@@ -9,7 +9,7 @@ namespace engine {
 
 namespace {
 
-float max_abs_diff(const Matrix& ours, const TensorView& ref) {
+float diff_from(const Matrix& ours, const TensorView& ref) {
     if (ref.shape.size() != 2 || ref.shape[0] != ours.rows || ref.shape[1] != ours.cols)
         throw std::runtime_error("reference tensor has a different shape");
     return max_abs_diff(ours.data.data(), ref.f32(), ours.data.size());
@@ -53,7 +53,7 @@ VerifyReport verify(const Model& model, const WeightFile& reference, size_t gree
         Matrix logits = model.forward(ids, /*last_only=*/false, &hidden);
 
         const TensorView& ref_logits = reference.get(p + "logits");
-        pr.max_logit_diff = max_abs_diff(logits, ref_logits);
+        pr.max_logit_diff = diff_from(logits, ref_logits);
         for (size_t t = 0; t < logits.rows; ++t) {
             const float* ref_row = ref_logits.f32() + t * logits.cols;
             if (argmax(logits.row(t), logits.cols) != argmax(ref_row, logits.cols))
@@ -63,7 +63,7 @@ VerifyReport verify(const Model& model, const WeightFile& reference, size_t gree
         for (size_t k = 0; k < hidden.size(); ++k) {
             const std::string name = p + "hidden/" + std::to_string(k);
             if (!reference.contains(name)) break;
-            pr.hidden_diffs.push_back(max_abs_diff(hidden[k], reference.get(name)));
+            pr.hidden_diffs.push_back(diff_from(hidden[k], reference.get(name)));
         }
 
         const TensorView& greedy_t = reference.get(p + "greedy_ids");

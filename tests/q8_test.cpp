@@ -116,7 +116,7 @@ TEST(LinearQ8, EqualsQuantizedDotExactly) {
             const std::vector<BlockQ8_0> row = quantize(random_values(in, rng, 0.1f));
             w.insert(w.end(), row.begin(), row.end());
         }
-        for (size_t rows : {1u, 2u, 5u}) {
+        for (size_t rows : {1u, 2u, 5u, 8u, 11u}) {
             Matrix x(rows, in);
             x.data = random_values(rows * in, rng);
             for (size_t threads : {1u, 3u}) {
@@ -287,7 +287,7 @@ TEST(LinearQ4, EqualsQuantizedDotExactly) {
             const std::vector<BlockQ4_0> row = quantize4(random_values(in, rng, 0.1f));
             w.insert(w.end(), row.begin(), row.end());
         }
-        for (size_t rows : {1u, 2u, 5u}) {
+        for (size_t rows : {1u, 2u, 5u, 8u, 11u}) {
             Matrix x(rows, in);
             x.data = random_values(rows * in, rng);
             for (size_t threads : {1u, 3u}) {

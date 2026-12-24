@@ -14,6 +14,7 @@ Usage:
   python tools/export_weights.py --model HuggingFaceTB/SmolLM2-135M --out models/smollm2-135m
 """
 import argparse
+import mmap
 import struct
 from pathlib import Path
 
@@ -106,6 +107,20 @@ class Q4Tensor:
         return ((self.v.astype(np.float32) - 8) * self.d.astype(np.float32)).reshape(self.shape)
 
 
+class F16Tensor:
+    """A weight matrix to be stored as float16. Converted only while it is
+    written, so a large model never needs a second copy in memory."""
+
+    def __init__(self, arr: np.ndarray):
+        self.arr = arr
+        self.shape = arr.shape
+        self.ndim = arr.ndim
+        self.nbytes = arr.size * 2
+
+    def tobytes(self) -> bytes:
+        return self.arr.astype("<f2").tobytes()
+
+
 def dequantize_q4_0(raw: np.ndarray, shape) -> np.ndarray:
     blocks = raw.reshape(-1, 2 + Q8_BLOCK // 2)
     d = blocks[:, :2].copy().view("<f2").astype(np.float32)
@@ -129,6 +144,8 @@ def write_container(path: Path, config_bytes: bytes, tensors: dict) -> None:
             dtype = DTYPE_Q8_0
         elif isinstance(arr, Q4Tensor):
             dtype = DTYPE_Q4_0
+        elif isinstance(arr, F16Tensor):
+            dtype = DTYPE_F16
         elif arr.dtype == np.float32:
             dtype = DTYPE_F32
         elif arr.dtype == np.int32:
@@ -167,23 +184,36 @@ def write_container(path: Path, config_bytes: bytes, tensors: dict) -> None:
             f.write(struct.pack("<QQ", offset, arr.nbytes))
         for (_, _, arr), offset in zip(entries, offsets):
             f.write(b"\x00" * (offset - f.tell()))
-            if isinstance(arr, (Q8Tensor, Q4Tensor)):
+            if isinstance(arr, (Q8Tensor, Q4Tensor, F16Tensor)):
                 f.write(arr.tobytes())
             else:
                 f.write(np.ascontiguousarray(arr).astype(arr.dtype.newbyteorder("<")).tobytes())
 
 
+def read_config(path: Path) -> bytes:
+    with open(path, "rb") as f:
+        head = f.read(12)
+        return f.read(struct.unpack_from("<I", head, 8)[0])
+
+
 def read_container(path: Path):
     """Inverse of write_container: returns (config_bytes, {name: numpy array}).
-    Q8_0 tensors come back dequantized to float32."""
-    data = Path(path).read_bytes()
+    Q8_0 and Q4_0 tensors come back dequantized to float32."""
+    return read_config(path), dict(iter_container(path))
+
+
+def iter_container(path: Path):
+    """Yields (name, numpy array) one tensor at a time. The file is
+    memory-mapped: the arrays are views of it, read from disk when used, so a
+    model larger than the free memory can be processed."""
+    with open(path, "rb") as f:
+        data = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
     if data[:4] != MAGIC:
         raise ValueError(f"{path}: not a model file")
     pos = 8
     (config_len,) = struct.unpack_from("<I", data, pos); pos += 4
-    config_bytes = data[pos:pos + config_len]; pos += config_len
+    pos += config_len
     (count,) = struct.unpack_from("<I", data, pos); pos += 4
-    tensors = {}
     for _ in range(count):
         (name_len,) = struct.unpack_from("<I", data, pos); pos += 4
         name = data[pos:pos + name_len].decode("utf-8"); pos += name_len
@@ -192,13 +222,12 @@ def read_container(path: Path):
         offset, nbytes = struct.unpack_from("<QQ", data, pos); pos += 16
         if dtype in (DTYPE_Q8_0, DTYPE_Q4_0):
             raw = np.frombuffer(data, np.uint8, nbytes, offset)
-            tensors[name] = (dequantize_q8_0 if dtype == DTYPE_Q8_0 else dequantize_q4_0)(raw, shape)
+            yield name, (dequantize_q8_0 if dtype == DTYPE_Q8_0 else dequantize_q4_0)(raw, shape)
             continue
         np_dtype = {DTYPE_F32: np.dtype("<f4"), DTYPE_I32: np.dtype("<i4"),
                     DTYPE_F16: np.dtype("<f2")}[dtype]
-        tensors[name] = np.frombuffer(data, np_dtype, nbytes // np_dtype.itemsize,
-                                      offset).reshape(shape)
-    return config_bytes, tensors
+        yield name, np.frombuffer(data, np_dtype, nbytes // np_dtype.itemsize,
+                                  offset).reshape(shape)
 
 
 def load_model(path: Path):
@@ -208,7 +237,7 @@ def load_model(path: Path):
     independent of how (or with which library versions) the file was made."""
     from transformers import LlamaConfig, LlamaForCausalLM
 
-    config_bytes, tensors = read_container(path)
+    config_bytes = read_config(path)
     (vocab, hidden, layers, heads, kv_heads, inter, max_pos, eps, theta, bos, eos,
      tied) = struct.unpack("<7I2f3I", config_bytes)
     cfg = LlamaConfig(
@@ -220,10 +249,20 @@ def load_model(path: Path):
     model = LlamaForCausalLM(cfg).eval()
     # float16 tensors are widened to float32: PyTorch then computes exactly
     # what the engine computes (float16 weights, float32 arithmetic).
-    state = {k: torch.from_numpy(v.astype(np.float32)) for k, v in tensors.items()}
-    missing, unexpected = model.load_state_dict(state, strict=False)
+    # Copied one tensor at a time, so only one full model is in memory.
+    params = model.state_dict()
+    missing, unexpected = set(params), []
+    with torch.no_grad():
+        for k, v in iter_container(path):
+            if k not in params:
+                unexpected.append(k)
+                continue
+            if tuple(params[k].shape) != tuple(v.shape):
+                raise ValueError(f"{path}: {k} has shape {v.shape}, expected {tuple(params[k].shape)}")
+            params[k].copy_(torch.from_numpy(v.astype(np.float32)))
+            missing.discard(k)
     allowed_missing = {"lm_head.weight"} if tied else set()
-    if set(missing) - allowed_missing or unexpected:
+    if missing - allowed_missing or unexpected:
         raise ValueError(f"{path}: missing {missing}, unexpected {unexpected}")
     if tied:
         model.tie_weights()
@@ -329,8 +368,10 @@ def check_supported(cfg) -> None:
         raise SystemExit("Unsupported model:\n  " + "\n  ".join(problems))
 
 
-def export_model(model, out_dir: Path, f16: bool = False, q8: bool = False, q4: bool = False) -> None:
-    """With f16, weight matrices (2-D tensors) are stored as float16; with q8,
+def export_model(model, out_dir: Path, f16: bool = False, q8: bool = False, q4: bool = False,
+                 values: dict = None) -> None:
+    """Stores the model's weights, or for names in `values` those arrays.
+    With f16, weight matrices (2-D tensors) are stored as float16; with q8,
     as Q8_0; with q4, as Q4_0 except the embedding table (also the output
     layer when tied), which stays Q8_0. Norm weights stay float32."""
     cfg = model.config
@@ -340,12 +381,14 @@ def export_model(model, out_dir: Path, f16: bool = False, q8: bool = False, q4: 
         if name == "lm_head.weight" and tied:
             continue  # same data as model.embed_tokens.weight
         arr = param.detach().to(torch.float32).cpu().numpy()
+        if values is not None and name in values:
+            arr = values[name]
         if q4 and arr.ndim == 2:
             tensors[name] = Q8Tensor(arr) if name in Q4_KEEP_Q8 else Q4Tensor(arr)
         elif q8 and arr.ndim == 2:
             tensors[name] = Q8Tensor(arr)
         else:
-            tensors[name] = arr.astype(np.float16) if f16 and arr.ndim == 2 else arr
+            tensors[name] = F16Tensor(arr) if f16 and arr.ndim == 2 else arr
     write_container(out_dir / "model.bin", pack_config(cfg, tied), tensors)
     total = sum(int(np.prod(t.shape)) for t in tensors.values())
     print(f"model.bin: {len(tensors)} tensors, {total / 1e6:.1f}M parameters")

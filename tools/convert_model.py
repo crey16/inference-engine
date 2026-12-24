@@ -35,7 +35,6 @@ def main() -> None:
 
     model = ew.load_model(args.src / "model.bin")
     if quantized:
-        original = {n: p.detach().clone() for n, p in model.named_parameters() if p.dim() == 2}
         (ew.quantize_model_q4_0 if args.q4 else ew.quantize_model_q8_0)(model)
     else:
         with torch.no_grad():
@@ -49,20 +48,14 @@ def main() -> None:
 
     args.out.mkdir(parents=True, exist_ok=True)
     if quantized:
-        # Quantize the ORIGINAL weights for the file, then check that reading
-        # the file back gives exactly the weights the reference used.
-        with torch.no_grad():
-            saved = {n: p.detach().clone() for n, p in model.named_parameters() if p.dim() == 2}
-            for n, p in model.named_parameters():
-                if n in original:
-                    p.copy_(original[n])
-            ew.export_model(model, args.out, q8=args.q8, q4=args.q4)
-            for n, p in model.named_parameters():
-                if n in saved:
-                    p.copy_(saved[n])
-        _, back = ew.read_container(args.out / "model.bin")
-        for n, t in back.items():
-            if n in saved and not torch.equal(torch.from_numpy(t.copy()), saved[n]):
+        # Quantize the ORIGINAL weights for the file (read from <in> again, not
+        # kept in memory), then check that reading the file back gives exactly
+        # the weights the reference uses.
+        original = {n: a for n, a in ew.read_container(args.src / "model.bin")[1].items() if a.ndim == 2}
+        ew.export_model(model, args.out, q8=args.q8, q4=args.q4, values=original)
+        used = dict(model.named_parameters())
+        for n, a in ew.iter_container(args.out / "model.bin"):
+            if n in original and not torch.equal(torch.from_numpy(a.copy()), used[n].detach()):
                 raise RuntimeError(f"{n}: file does not hold the reference's weights")
         print("note: real 8-bit and 4-bit models are checked with `engine compare` against float32, not\n"
               "      `engine verify` (rounding to 8 or 4 bits makes logit-by-logit comparison\n"

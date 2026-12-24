@@ -189,6 +189,11 @@ __global__ void matvec_kernel(const float* x, const WT* W, float* y, int in, int
 // tile of tokens the others find it in the SM's cache.
 // ---------------------------------------------------------------------------
 constexpr int kTile = 16;                  // tensor-core tile side
+// REVIEW(occupancy): Why 32 tokens and not 64 or 128? Every thread keeps its
+// running sums in registers, and a processor (SM) has a fixed number of them to
+// share out. More tokens per block = more sums per thread = fewer blocks at
+// once = nothing else to work on while a load is under way. With too few
+// tokens the weights are read too often. Measured in docs/cuda.md.
 constexpr int kTileRows = 32;              // tokens per block (a multiple of 16)
 constexpr int kTileOuts = kTile * kWarps;  // outputs per block
 constexpr int kStripSteps = 16;            // steps of 16 inputs per strip
